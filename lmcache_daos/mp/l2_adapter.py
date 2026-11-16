@@ -97,6 +97,36 @@ def _key_to_name(key: ObjectKey) -> str:
     return base
 
 
+def _name_to_key(name: str) -> Optional[ObjectKey]:
+    """Inverse of :func:`_key_to_name`, or None for anything that is not a key
+    (the warm-up probe, a stray file).
+
+    The '/' -> '_' fold is not reversible, so a model id such as
+    ``Qwen/Qwen3-14B`` comes back as ``Qwen_Qwen3-14B``. That key still maps
+    to the same object (``_key_to_name`` of it is the same name), which is
+    all eviction needs: accounting and ``delete()`` stay exact. What it loses
+    is recency -- a live request touches the real key, not this alias -- so a
+    pre-existing object is evicted in scan order, before anything stored or
+    touched since the start.
+    """
+    parts = name.split(_SEP)
+    if len(parts) not in (4, 5) or not parts[0]:
+        return None
+    try:
+        rank = int(parts[1], 16)
+        group = int(parts[2], 16)
+        chunk = bytes.fromhex(parts[3])
+        return ObjectKey(
+            chunk_hash=chunk,
+            model_name=parts[0],
+            kv_rank=rank,
+            object_group_id=group,
+            cache_salt=parts[4] if len(parts) == 5 else "",
+        )
+    except ValueError:
+        return None
+
+
 def _expected_bytes(layout: Optional[MemoryLayoutDesc]) -> Optional[int]:
     """Byte size implied by a MemoryLayoutDesc, or None if unknown."""
     if layout is None:
@@ -219,6 +249,7 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
         probe_chunks: int = 64,
         rank_guard: bool = False,
         guard: Optional[dict] = None,
+        scan_on_start: Optional[bool] = None,
     ):
         self.pool = pool
         self.container = container
@@ -233,6 +264,9 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
         self.probe_chunks = probe_chunks
         self.rank_guard = rank_guard
         self.guard = dict(guard or {})
+        # None = scan iff there is a capacity to account against.
+        self.scan_on_start = (max_capacity_gb > 0 if scan_on_start is None
+                              else scan_on_start)
 
     @classmethod
     def from_dict(cls, d: dict) -> "DaosL2AdapterConfig":
@@ -272,6 +306,9 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
         rank_guard = d.get("rank_guard", False)
         if not isinstance(rank_guard, bool):
             raise ValueError("daos: 'rank_guard' must be a boolean")
+        scan_on_start = d.get("scan_on_start")
+        if scan_on_start is not None and not isinstance(scan_on_start, bool):
+            raise ValueError("daos: 'scan_on_start' must be a boolean")
         guard = {}
         for k, typ in (("buckets", int), ("deadline", (int, float)),
                        ("write_deadline", (int, float)), ("min_bw", (int, float)),
@@ -312,6 +349,7 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
             probe_chunks=probe_chunks,
             rank_guard=rank_guard,
             guard=guard,
+            scan_on_start=scan_on_start,
         )
         # Optional common sub-configs handled by the base class parsers.
         cfg.eviction_config = cls._parse_eviction_config(d)
@@ -361,6 +399,11 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
             "guard_admit_new_at / guard_admit_all_at (0.15 / 0.05) refuse relocated / all "
             "writes to a target under them; guard_punch_hold (default true) holds deletes "
             "while a rank is down (doc/EVICTION-DESIGN.md)\n"
+            "- scan_on_start (bool): at start-up, list the objects already under "
+            "root and count them against max_capacity_gb, so eviction also covers "
+            "what earlier runs wrote (optional, default true when "
+            "max_capacity_gb > 0). Runs in the background; DFS only, not with "
+            "rank_guard\n"
             "- eviction / persist_enabled / serde: common L2 options"
         )
 
@@ -473,6 +516,29 @@ class DaosL2Adapter(L2AdapterInterface):
             "last_error_at": 0.0,
         }
         self._closing = False
+        # Start-up scan (see _scan_existing). Until it finishes, names that
+        # stores and deletes report are remembered so the scan neither counts
+        # an object twice nor counts one that is already gone; afterwards the
+        # set is dropped. _scanned keeps what the scan found so a listener
+        # registered after it finished still hears about those keys.
+        self._scan_lock = threading.Lock()
+        self._scan_seen: Optional[set] = None
+        self._scanned: Optional[tuple] = None
+        self._scan_thread = None
+        self._stats["scan"] = {"state": "off", "objects": 0, "bytes": 0,
+                               "skipped": 0, "seconds": 0.0}
+        if config.scan_on_start:
+            if config.rank_guard or not hasattr(self._dfs, "iterdir"):
+                logger.warning(
+                    "DaosL2Adapter: scan_on_start needs DFS enumeration, which "
+                    "rank_guard does not have; objects from earlier runs are not "
+                    "counted against max_capacity_gb")
+            else:
+                self._scan_seen = set()
+                self._stats["scan"]["state"] = "running"
+                self._scan_thread = threading.Thread(
+                    target=self._scan_existing, name="daos-l2-scan", daemon=True)
+                self._scan_thread.start()
         self._status_thread = None
         if config.status_interval_s > 0:
             self._status_thread = threading.Thread(
@@ -523,6 +589,121 @@ class DaosL2Adapter(L2AdapterInterface):
         except Exception as e:  # pragma: no cover - best effort
             logger.warning("DaosL2Adapter warm-up failed (%s) after %.1f ms",
                            e, (time.monotonic() - t0) * 1e3)
+
+    # -- start-up scan ------------------------------------------------------
+    def _scan_existing(self) -> None:
+        """Count objects that earlier runs left under ``root``.
+
+        Without this, accounting starts at zero on every restart: what is
+        already in the container is never charged against max_capacity_gb and
+        the eviction controller never hears of it, so it can never be deleted
+        and the container grows by one run's worth per restart (moon aging,
+        2026-11-16). The upstream raw_block adapter does the same at start-up
+        (RawBlockCore recovery + listener seeding).
+
+        Runs on its own thread so the server starts serving at once; sizes are
+        stat'ed on the metadata pool in batches. Keys are reported to listeners
+        through ``_notify_keys_stored`` in one go at the end, minus any name a
+        store or delete touched while the scan ran (``_scan_note``): those are
+        reported by the store/delete itself.
+        """
+        t0 = time.monotonic()
+        keys: List[ObjectKey] = []
+        names: List[str] = []
+        sizes_out: List[int] = []
+        skipped = 0
+        state = "done"
+        try:
+            batch: List[str] = []
+
+            def flush():
+                nonlocal skipped
+                sizes = list(self._meta.map(
+                    lambda n: self._dfs.stat_size(f"{self._root}/{n}"), batch))
+                for n, sz in zip(batch, sizes):
+                    if sz:
+                        names.append(n)
+                        keys.append(_name_to_key(n))
+                        sizes_out.append(sz)
+                    else:
+                        skipped += 1  # gone since listed, or empty (torn)
+                batch.clear()
+
+            for name in self._dfs.iterdir(self._root):
+                if self._closing:
+                    state = "aborted"
+                    break
+                if _name_to_key(name) is None:
+                    skipped += 1
+                    continue
+                batch.append(name)
+                if len(batch) >= 1024:
+                    flush()
+            if batch and state == "done":
+                flush()
+        except Exception as e:
+            logger.warning("DaosL2Adapter start-up scan failed after %d objects: %s",
+                           len(keys), e)
+            # Not _note_error: health is about serving, and a failed scan only
+            # means older objects stay uncounted, as before this existed.
+            state = "failed"
+
+        with self._scan_lock:
+            seen = self._scan_seen or set()
+            self._scan_seen = None
+            keep = [i for i, n in enumerate(names) if n not in seen]
+            keys = [keys[i] for i in keep]
+            sizes = [sizes_out[i] for i in keep]
+            if state != "aborted":
+                self._scanned = (keys, sizes)
+                if keys:
+                    # Under _scan_lock so register_listener() cannot slip in
+                    # between: every listener gets these keys exactly once.
+                    self._notify_keys_stored(keys, sizes)
+        total = sum(sizes)
+        secs = time.monotonic() - t0
+        with self._lock:
+            self._stats["scan"] = {"state": state, "objects": len(keys),
+                                   "bytes": total, "skipped": skipped,
+                                   "seconds": round(secs, 1)}
+        logger.info(
+            "DaosL2Adapter start-up scan %s: %d objects, %.1f GiB already in %s "
+            "(%d other entries skipped) in %.1f s; capacity %.1f GiB",
+            state, len(keys), total / (1 << 30), self._root, skipped, secs,
+            self._max_capacity_bytes / (1 << 30))
+        if self._max_capacity_bytes and total > self._max_capacity_bytes:
+            logger.warning(
+                "DaosL2Adapter: %.1f GiB from earlier runs exceeds max_capacity_gb "
+                "%.1f; eviction will delete the excess",
+                total / (1 << 30), self._max_capacity_bytes / (1 << 30))
+
+    def _scan_note(self, key: ObjectKey) -> None:
+        """Called *before* a store writes or a delete removes ``key``: if the
+        scan has not filtered yet it drops the name, if it has, the scan
+        listed the container before this write/remove and did not see it."""
+        if self._scan_seen is None:
+            return
+        with self._scan_lock:
+            if self._scan_seen is not None:
+                self._scan_seen.add(_key_to_name(key))
+
+    def register_listener(self, listener) -> None:
+        """Register, and replay the scan's keys if it already finished."""
+        with self._scan_lock:
+            super().register_listener(listener)
+            if self._scanned and self._scanned[0]:
+                try:
+                    listener.on_l2_keys_stored(*self._scanned)
+                except Exception as e:  # pragma: no cover - listener's problem
+                    logger.warning("DaosL2Adapter scan replay to listener failed: %s", e)
+
+    def wait_scan(self, timeout: Optional[float] = None) -> bool:
+        """Block until the start-up scan is over (tests, tools)."""
+        t = self._scan_thread
+        if t is not None:
+            t.join(timeout)
+            return not t.is_alive()
+        return True
 
     # -- event fds ----------------------------------------------------------
     def get_store_event_fd(self) -> int:
@@ -594,6 +775,7 @@ class DaosL2Adapter(L2AdapterInterface):
             have = self._dfs.stat_size(path)
             if have == n:
                 return 0
+            self._scan_note(key)
             h = self._dfs.open_rdwr_create(path)
             try:
                 wrote = self._dfs.write_obj_from(h, 0, n, src)
@@ -817,6 +999,7 @@ class DaosL2Adapter(L2AdapterInterface):
                 size = self._dfs.stat_size(path)
                 if size is None:
                     continue
+                self._scan_note(key)
                 if self._dfs.remove(path):
                     deleted.append(key)
                     sizes.append(size)
@@ -903,6 +1086,7 @@ class DaosL2Adapter(L2AdapterInterface):
 
     def close(self) -> None:
         self._closing = True
+        self.wait_scan(30.0)
         # Let in-flight tasks drain (they hold MemoryObj buffers the caller
         # still owns), then release the pool and the DFS mount.
         deadline = time.monotonic() + 30.0

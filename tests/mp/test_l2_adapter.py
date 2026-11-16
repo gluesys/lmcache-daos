@@ -14,7 +14,9 @@ What it proves:
   * store is idempotent (second store skipped, bytes not double counted);
   * a locked key survives delete(), an unlocked one does not, and the byte
     accounting goes back to zero;
-  * every task signals its eventfd exactly once and results are popped once.
+  * every task signals its eventfd exactly once and results are popped once;
+  * a restarted adapter counts the objects an earlier run left (start-up
+    scan) and hands them to the eviction listener exactly once.
 """
 
 from __future__ import annotations
@@ -35,6 +37,7 @@ from lmcache_daos.mp.l2_adapter import (  # noqa: E402
     DaosL2Adapter,
     DaosL2AdapterConfig,
     _key_to_name,
+    _name_to_key,
 )
 
 
@@ -85,6 +88,11 @@ class FakeDfs:
         with self.lock:
             return self.files.pop(path, None) is not None
 
+    def iterdir(self, path):
+        with self.lock:
+            names = [p[len(path) + 1:] for p in self.files if p.startswith(path + "/")]
+        yield from names
+
     def close(self):
         pass
 
@@ -122,12 +130,12 @@ def wait_result(fn, tid, fd):
     return res
 
 
-def make(schedule="fifo"):
+def make(schedule="fifo", dfs=None, **extra):
     cfg = DaosL2AdapterConfig.from_dict(
         {"type": "daos", "pool": "p", "container": "c", "root": "/mp",
-         "workers": 4, "max_capacity_gb": 1, "load_schedule": schedule}
+         "workers": 4, "max_capacity_gb": 1, "load_schedule": schedule, **extra}
     )
-    dfs = FakeDfs()
+    dfs = dfs or FakeDfs()
     ad = DaosL2Adapter(cfg, dfs_factory=lambda: dfs)
     # The constructor writes, reads and removes a per-process SX warm-up
     # probe; nothing of it may remain, so the object counts below are exact.
@@ -423,6 +431,153 @@ def test_memory_tags_say_remote_storage():
             MemorySegment.STORAGE, MemoryResidency.REMOTE)
     finally:
         ad.close()
+
+
+class Listener:
+    def __init__(self):
+        self.stored = []
+
+    def on_l2_keys_stored(self, keys, sizes):
+        self.stored.extend(zip(keys, sizes))
+
+    def on_l2_keys_accessed(self, keys):
+        pass
+
+    def on_l2_keys_deleted(self, keys):
+        pass
+
+
+def store(ad, keys, n):
+    tid = ad.submit_store_task(keys, [FakeObj(n, b"z" * n) for _ in keys])
+    wait_fd(ad.get_store_event_fd())
+    assert ad.pop_completed_store_tasks()[tid].is_successful()
+
+
+def test_name_to_key_round_trip():
+    for k in (key(1), key(2, salt="tenant-a"),
+              ObjectKey(chunk_hash=b"\x07" * 32, model_name="m", kv_rank=0x1234,
+                        object_group_id=3)):
+        back = _name_to_key(_key_to_name(k))
+        assert _key_to_name(back) == _key_to_name(k)
+        assert (back.kv_rank, back.object_group_id, back.chunk_hash, back.cache_salt) == \
+            (k.kv_rank, k.object_group_id, k.chunk_hash, k.cache_salt)
+    # '/' is folded, so the model comes back folded (same object, see docstring)
+    assert _name_to_key(_key_to_name(key(1))).model_name == "Qwen_Qwen3-14B"
+    for junk in (".daos-l2-probe.123", "a@b", "m@zz@0@00", "m@0@0@0g", "@0@0@00"):
+        assert _name_to_key(junk) is None, junk
+
+
+def test_restart_counts_objects_from_earlier_run():
+    n = 4096
+    ad, dfs = make()
+    store(ad, [key(1), key(2), key(3, salt="t")], n)
+    ad.close()
+    dfs.files["/mp/not-a-key"] = bytearray(b"x" * 10)
+
+    # Before the fix a restart started at 0 bytes and these three objects
+    # were never charged or evictable.
+    ad, _ = make(dfs=dfs)
+    assert ad.wait_scan(5)
+    assert ad.get_usage().total_bytes_used == 3 * n
+    st = ad.report_status()["scan"]
+    assert st["state"] == "done" and st["objects"] == 3 and st["bytes"] == 3 * n
+    assert st["skipped"] == 1
+    assert ad.get_usage().bytes_by_cache_salt["t"] == n
+
+    # The eviction controller registers after construction: it must still
+    # learn the keys, and deleting them must bring accounting back to 0.
+    lis = Listener()
+    ad.register_listener(lis)
+    assert sorted(_key_to_name(k) for k, _ in lis.stored) == \
+        sorted(_key_to_name(k) for k in (key(1), key(2), key(3, salt="t")))
+    assert all(sz == n for _, sz in lis.stored)
+    ad.delete([k for k, _ in lis.stored])
+    assert ad.get_usage().total_bytes_used == 0
+    assert set(dfs.files) == {"/mp/not-a-key"}
+    ad.close()
+
+
+class GatedDfs(FakeDfs):
+    """iterdir blocks until the test opens the gate -- after listing, or
+    (``list_after_gate``) before it, so what the test writes meanwhile is
+    listed and stat'ed by the scan."""
+
+    def __init__(self, files, list_after_gate=False):
+        super().__init__()
+        self.files = files
+        self.list_after_gate = list_after_gate
+        self.listed = threading.Event()
+        self.gate = threading.Event()
+
+    def iterdir(self, path):
+        if self.list_after_gate:
+            self.listed.set()
+            assert self.gate.wait(5)
+        names = list(super().iterdir(path))
+        if not self.list_after_gate:
+            self.listed.set()
+            assert self.gate.wait(5)
+        yield from names
+
+
+def test_listener_registered_during_scan_hears_keys_once():
+    n = 1024
+    ad, dfs = make()
+    store(ad, [key(1), key(2)], n)
+    ad.close()
+    gated = GatedDfs(dfs.files)
+    ad, _ = make(dfs=gated)
+    assert gated.listed.wait(5)
+    lis = Listener()
+    ad.register_listener(lis)        # scan still running
+    assert lis.stored == []
+    gated.gate.set()
+    assert ad.wait_scan(5)
+    assert len(lis.stored) == 2
+    ad.close()
+
+
+def test_store_during_scan_is_not_double_counted():
+    n = 1024
+    ad, dfs = make()
+    store(ad, [key(1)], n)
+    ad.close()
+    gated = GatedDfs(dfs.files, list_after_gate=True)
+    ad, _ = make(dfs=gated)
+    assert gated.listed.wait(5)
+    # key(1) re-store: same size, skipped. key(2): new, written before the scan
+    # lists the directory -- the scan sees it too, and must leave it to the
+    # store's own notification.
+    store(ad, [key(1), key(2)], n)
+    assert ad.get_usage().total_bytes_used == n
+    gated.gate.set()
+    assert ad.wait_scan(5)
+    assert ad.get_usage().total_bytes_used == 2 * n
+    ad.close()
+
+
+def test_scan_defaults_and_opt_out():
+    ad, dfs = make()
+    store(ad, [key(1)], 512)
+    ad.close()
+    # no capacity -> no eviction -> no scan by default
+    ad, _ = make(dfs=dfs, max_capacity_gb=0)
+    assert ad.report_status()["scan"]["state"] == "off"
+    assert ad.get_usage().total_bytes_used == 0
+    ad.close()
+    ad, _ = make(dfs=dfs, scan_on_start=False)
+    assert ad.report_status()["scan"]["state"] == "off"
+    ad.close()
+    ad, _ = make(dfs=dfs, max_capacity_gb=0, scan_on_start=True)
+    assert ad.wait_scan(5) and ad.get_usage().total_bytes_used == 512
+    ad.close()
+    try:
+        DaosL2AdapterConfig.from_dict({"type": "daos", "pool": "p", "container": "c",
+                                       "scan_on_start": "yes"})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("accepted scan_on_start='yes'")
 
 
 if __name__ == "__main__":
