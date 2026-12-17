@@ -35,7 +35,7 @@ Design choices (see doc/MP-MODE-PLAN.md):
 * So nothing here removes an object a reader may hold. ``delete()`` renames
   it into ``<root>/.trash`` -- the directory entry moves, the object is not
   touched, a read already under way completes -- and a reaper removes trash
-  entries ``delete_grace_s`` (default 60) after they got there. A path opened
+  entries ``delete_grace_s`` (default 10) after they got there. A path opened
   after the rename is simply absent: a miss. The load path pays nothing.
   Every server sharing a root must run this; one that removes directly
   brings the race back for the others.
@@ -227,7 +227,7 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
 
         {"type": "daos", "pool": "attr1", "container": "kvlmc5",
          "root": "/mp", "workers": 8, "max_capacity_gb": 0,
-         "verify_size": true, "delete_grace_s": 60,
+         "verify_size": true, "delete_grace_s": 10,
          "verify_checksum": false}
     """
 
@@ -241,7 +241,12 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
         max_capacity_gb: float = 0.0,
         verify_size: bool = True,
         verify_checksum: bool = False,
-        delete_grace_s: float = 60.0,
+        # Has to outlast one read, open to last byte: 3-10 ms for a 28 MiB
+        # object, 230 ms at worst under mixed load on haetae. 10 s is ~40x
+        # that; 2 s measured clean over 19,200 racing loads. What it does not
+        # cover is a read stalled longer than this by an outage that then
+        # completes.
+        delete_grace_s: float = 10.0,
         # Defaulted off, which meant the status thread never started and a
         # default deployment reported nothing at all. 60 s is quiet enough to
         # leave on and frequent enough that an outage is noticed within a
@@ -295,7 +300,7 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
         verify_checksum = d.get("verify_checksum", False)
         if not isinstance(verify_checksum, bool):
             raise ValueError("daos: 'verify_checksum' must be a boolean")
-        grace = d.get("delete_grace_s", 60)
+        grace = d.get("delete_grace_s", 10)
         if not isinstance(grace, (int, float)) or isinstance(grace, bool) or grace < 0:
             raise ValueError("daos: 'delete_grace_s' must be >= 0")
         status_interval = d.get("status_interval_s", 0)
@@ -384,7 +389,7 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
             "(optional, default true)\n"
             "- delete_grace_s (number): delete() renames the object into "
             "<root>/.trash and removes it this many seconds later (optional, "
-            "default 60; 0 removes at once). A DAOS read that overlaps a remove "
+            "default 10; 0 removes at once). A DAOS read that overlaps a remove "
             "returns full length with zero-filled chunks; the rename leaves "
             "reads under way intact. Space comes back after the grace period. "
             "Every server sharing a root must use it; not applied with rank_guard\n"
@@ -681,10 +686,10 @@ class DaosL2Adapter(L2AdapterInterface):
         with self._lock:
             self._trash_seq += 1
             seq = self._trash_seq
-        # The time it was trashed is in the name, so any server -- or this
+        # The time it was trashed (ms) is in the name, so any server -- or this
         # one after a restart -- can tell when it is due. No original name:
         # key names run up to the 255-byte limit already.
-        name = "%x.%s.%x" % (int(time.time()), self._trash_id, seq)
+        name = "%x.%s.%x" % (int(time.time() * 1000), self._trash_id, seq)
         try:
             self._dfs.move(self._root_h, path.rsplit("/", 1)[1], self._trash_h, name)
         except OSError as e:
@@ -702,7 +707,7 @@ class DaosL2Adapter(L2AdapterInterface):
         n = 0
         for name in list(self._dfs.iterdir(self._trash)):
             try:
-                born = int(name.split(".", 1)[0], 16)
+                born = int(name.split(".", 1)[0], 16) / 1000.0
             except ValueError:
                 continue                     # not ours to judge
             if now - born < self._grace:

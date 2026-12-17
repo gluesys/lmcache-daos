@@ -359,8 +359,8 @@ def test_delete_renames_into_the_trash_and_reaps_after_the_grace_period():
 
 def test_trash_left_by_another_server_is_reaped_only_when_due():
     dfs = FakeDfs()
-    dfs.files["/mp/.trash/%x.deadbeef.1" % int(time.time() - 3600)] = bytearray(b"old")
-    dfs.files["/mp/.trash/%x.deadbeef.2" % int(time.time())] = bytearray(b"fresh")
+    dfs.files["/mp/.trash/%x.deadbeef.1" % int((time.time() - 3600) * 1000)] = bytearray(b"old")
+    dfs.files["/mp/.trash/%x.deadbeef.2" % int(time.time() * 1000)] = bytearray(b"fresh")
     dfs.files["/mp/.trash/not-a-trash-name"] = bytearray(b"?")
     ad, _ = make(dfs=dfs, delete_grace_s=30)
     deadline = time.monotonic() + 5
@@ -386,7 +386,7 @@ def test_a_replaced_object_goes_through_the_trash_too():
 
 def test_defaults():
     cfg = DaosL2AdapterConfig.from_dict({"type": "daos", "pool": "p", "container": "c"})
-    assert cfg.delete_grace_s == 60.0 and cfg.verify_checksum is False
+    assert cfg.delete_grace_s == 10.0 and cfg.verify_checksum is False
     for bad in ({"delete_grace_s": -1}, {"delete_grace_s": True}, {"delete_grace_s": "1"}):
         try:
             DaosL2AdapterConfig.from_dict(

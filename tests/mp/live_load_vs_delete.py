@@ -115,7 +115,7 @@ def race(cksum, grace):
 
 
 def bench():
-    for cksum, grace in ((False, 60), (False, 0), (True, 60), (False, 60), (False, 0), (True, 60)):
+    for cksum, grace in ((False, 10), (False, 0), (True, 10), (False, 10), (False, 0), (True, 10)):
         a = adapter(cksum, grace, ROOT + "-bench")
         keys = [key(99, i) for i in range(64)]
         data = payload(7)
@@ -146,4 +146,4 @@ if __name__ == "__main__":
         bench()
         sys.exit(0)
     sys.exit(1 if race(os.environ.get("CKSUM", "0") == "1",
-                       float(os.environ.get("GRACE", "60"))) else 0)
+                       float(os.environ.get("GRACE", "10"))) else 0)

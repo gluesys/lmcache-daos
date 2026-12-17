@@ -40,7 +40,7 @@ doc/MP-MODE-PLAN.md (이 문서) → 결과는 deploy/README.md §11 로
 
 ```json
 {"type":"daos","pool":"attr1","container":"kvlmc5","root":"/mp",
- "workers":8,"max_capacity_gb":0,"verify_size":true,"delete_grace_s":60}
+ "workers":8,"max_capacity_gb":0,"verify_size":true,"delete_grace_s":10}
 ```
 
 `pool/container` 는 기존 커넥터의 `plugin://daos/<pool>/<cont>` 와 같은 대상이고, `root` 로 in-process
@@ -61,7 +61,7 @@ fs 어댑터처럼 **raw 페이로드만** 저장한다. 레이아웃은 호출�
 조각(dkey)별 fetch 이고 스냅샷이 없으며, 배열 계층은 가장 높은 조각에 데이터가 있으면 앞의 빈
 조각을 구멍으로 보고 0 으로 채운다(`dc_array.c` `check_short_read_cb`). 해태·cxl2 에서 재현.
 대책: `delete()` 는 `<root>/.trash/<시각>.<서버>.<순번>` 으로 이름만 바꾸고 `delete_grace_s`(기본
-60 초) 뒤에 지운다. load 경로 비용 0. 내용 검증이 필요한 환경은 `verify_checksum`(기본 끔,
+10 초) 뒤에 지운다. load 경로 비용 0. 내용 검증이 필요한 환경은 `verify_checksum`(기본 끔,
 트레일러 `LDK1`·CRC-32·길이)을 켠다.
 
 ### 2.4 실행 모델
