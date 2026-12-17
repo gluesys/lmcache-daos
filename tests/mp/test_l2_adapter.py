@@ -73,6 +73,8 @@ class FakeDfs:
         data = ctypes.string_at(src, length)
         with self.lock:
             buf = self.files[h]
+            if len(buf) < offset:                      # sparse, as a file is
+                buf.extend(bytes(offset - len(buf)))
             buf[offset:offset + length] = data
         return length
 
@@ -293,7 +295,90 @@ def test_damaged_trailer_is_a_miss():
     dfs.files[path][n:n + 16] = bytes(16)              # a hole over the trailer
     assert not _load(ad, [k], [FakeObj(n)]).test(0)
     assert ad.report_status()["load_no_trailer"] == 1
+    # Right size, bad trailer: the next store must repair it, not skip it.
+    assert _store(ad, [k], [FakeObj(n, b"q" * n)]).bytes_transferred() == n
+    dst = FakeObj(n)
+    assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"q" * n
+    assert ad.report_status()["store_rewritten"] == 1
     ad.close()
+
+
+def test_second_store_of_a_key_leaves_the_first_ones_object_alone():
+    """With the trailer on, a store used to leave the object at the
+    bare-payload size until its last write; a second store of the same key
+    took that for the other layout and moved it to the trash."""
+    dfs = FakeDfs()
+    ad, _ = make(dfs=dfs, verify_checksum=True, delete_grace_s=30)
+    n = 4096
+    k = key(11)
+    in_payload, go = threading.Event(), threading.Event()
+    real = dfs.write_obj_from
+
+    def slow(h, offset, length, src):
+        if offset == 0 and not in_payload.is_set():
+            in_payload.set()                           # first store, mid-way
+            go.wait(5)
+        return real(h, offset, length, src)
+    dfs.write_obj_from = slow
+    first = threading.Thread(target=lambda: _store_raw(ad, k, n))
+    first.start()
+    assert in_payload.wait(5)
+    assert ad._store_one((k, FakeObj(n, b"s" * n))) == 0, "already there at full size: skip"
+    go.set()
+    first.join(5)
+    assert not any("/.trash/" in p for p in dfs.files), "nothing was moved away"
+    dst = FakeObj(n)
+    assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
+    ad.close()
+
+
+def _store_raw(ad, k, n):
+    assert ad._store_one((k, FakeObj(n, b"s" * n))) == n
+
+
+def test_a_reaper_with_a_shorter_grace_period_waits_for_the_deleters():
+    dfs = FakeDfs()
+    slow, _ = make(dfs=dfs, delete_grace_s=10)
+    n = 1024
+    _store(slow, [key(12)], [FakeObj(n, b"t" * n)])
+    quick, _ = make(dfs=dfs, delete_grace_s=0.2)      # its reaper scans every 50 ms
+    slow.delete([key(12)])
+    time.sleep(1.0)
+    assert [p for p in dfs.files if "/.trash/" in p], "10 s entry outlives a 0.2 s reaper"
+    assert quick.report_status()["reaped"] == 0
+    quick.close()
+    slow.close()
+
+
+def test_close_waits_for_the_reaper_before_releasing_the_connection():
+    dfs = FakeDfs()
+    dfs.files["/mp/.trash/%x.deadbeef.1" % int((time.time() - 3600) * 1000)] = bytearray(b"x")
+    dfs.files["/mp/.trash/%x.deadbeef.2" % int((time.time() - 3600) * 1000)] = bytearray(b"y")
+    in_remove, go, order = threading.Event(), threading.Event(), []
+    real_remove, real_close = dfs.remove, dfs.close
+
+    def remove(path):
+        if "/.trash/" not in path:                     # the start-up probe's
+            return real_remove(path)
+        in_remove.set()
+        go.wait(5)
+        order.append("remove")
+        return real_remove(path)
+
+    def close():
+        order.append("close")
+        return real_close()
+    dfs.remove, dfs.close = remove, close
+    ad, _ = make(dfs=dfs, delete_grace_s=30)
+    assert in_remove.wait(5)
+    closer = threading.Thread(target=ad.close)
+    closer.start()
+    time.sleep(0.3)
+    assert order == [], "close() must not release the connection under a DFS call"
+    go.set()
+    closer.join(10)
+    assert order == ["remove", "close"], order         # and no second remove after it
+
 
 
 def test_bare_payload_objects_are_misses_and_get_replaced():
@@ -360,7 +445,7 @@ def test_delete_renames_into_the_trash_and_reaps_after_the_grace_period():
 def test_trash_left_by_another_server_is_reaped_only_when_due():
     dfs = FakeDfs()
     dfs.files["/mp/.trash/%x.deadbeef.1" % int((time.time() - 3600) * 1000)] = bytearray(b"old")
-    dfs.files["/mp/.trash/%x.deadbeef.2" % int(time.time() * 1000)] = bytearray(b"fresh")
+    dfs.files["/mp/.trash/%x.deadbeef.2" % int((time.time() + 600) * 1000)] = bytearray(b"fresh")
     dfs.files["/mp/.trash/not-a-trash-name"] = bytearray(b"?")
     ad, _ = make(dfs=dfs, delete_grace_s=30)
     deadline = time.monotonic() + 5

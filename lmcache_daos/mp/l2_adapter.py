@@ -120,6 +120,11 @@ _TRAILER = struct.Struct("<4sIQ")
 _TRAILER_MAGIC = b"LDK1"
 _TRAILER_LEN = _TRAILER.size
 
+# Trash entries are named for the moment they may be removed, by the clock of
+# the server that put them there. Another server's reaper adds this much
+# before acting on it, for the difference between the two clocks.
+_CLOCK_SKEW_S = 2.0
+
 
 def _key_to_name(key: ObjectKey) -> str:
     model = key.model_name.replace("/", "_")
@@ -691,10 +696,11 @@ class DaosL2Adapter(L2AdapterInterface):
         with self._lock:
             self._trash_seq += 1
             seq = self._trash_seq
-        # The time it was trashed (ms) is in the name, so any server -- or this
-        # one after a restart -- can tell when it is due. No original name:
-        # key names run up to the 255-byte limit already.
-        name = "%x.%s.%x" % (int(time.time() * 1000), self._trash_id, seq)
+        # When it may be removed (ms) is in the name, decided here with *this*
+        # server's grace period: a reaper elsewhere, or this one restarted
+        # with another setting, must not cut it short. No original name: key
+        # names run up to the 255-byte limit already.
+        name = "%x.%s.%x" % (int((time.time() + self._grace) * 1000), self._trash_id, seq)
         try:
             self._dfs.move(self._root_h, path.rsplit("/", 1)[1], self._trash_h, name)
         except OSError as e:
@@ -706,16 +712,18 @@ class DaosL2Adapter(L2AdapterInterface):
         return True
 
     def _reap_once(self) -> int:
-        """Remove trash entries older than the grace period, whoever put them
-        there. Returns how many this call removed."""
-        now = time.time()
+        """Remove trash entries that are due, whoever put them there. Returns
+        how many this call removed."""
         n = 0
         for name in list(self._dfs.iterdir(self._trash)):
+            if self._closing:
+                break                        # close() is waiting for us
             try:
-                born = int(name.split(".", 1)[0], 16) / 1000.0
-            except ValueError:
+                due = int(name.split(".", 1)[0], 16) / 1000.0
+                mine = name.split(".")[1] == self._trash_id
+            except (ValueError, IndexError):
                 continue                     # not ours to judge
-            if now - born < self._grace:
+            if time.time() < due + (0.0 if mine else _CLOCK_SKEW_S):
                 continue
             try:
                 if self._dfs.remove(self._trash + "/" + name):
@@ -772,13 +780,21 @@ class DaosL2Adapter(L2AdapterInterface):
                 self._discard(path)
             h = self._dfs.open_rdwr_create(path)
             try:
-                wrote = self._dfs.write_obj_from(h, 0, n, src)
-                if wrote == n and self._cksum:
-                    # After the payload: the trailer is the commit record.
+                wrote = n
+                if self._cksum:
+                    # Trailer first, so the object has its final size from the
+                    # first write on. Payload first left it at the bare-payload
+                    # size meanwhile, and a second store of the same key took
+                    # that for "another layout" and moved the object away from
+                    # under this one. An object whose payload is not all there
+                    # yet is no hazard here: its CRC does not match, so a load
+                    # of it is a miss, and marks it for the next store.
                     tail = (ctypes.c_char * _TRAILER_LEN).from_buffer_copy(
                         _TRAILER.pack(_TRAILER_MAGIC, zlib.crc32(obj.byte_array), n))
                     if self._dfs.write_obj_from(h, n, _TRAILER_LEN, tail) != _TRAILER_LEN:
                         wrote = -1
+                if wrote == n:
+                    wrote = self._dfs.write_obj_from(h, 0, n, src)
             finally:
                 self._dfs.close_obj(h)
             if wrote != n:
@@ -938,14 +954,16 @@ class DaosL2Adapter(L2AdapterInterface):
                     # Trailer first: 16 bytes decide whether the payload is
                     # worth reading at all (gone, or the bare-payload layout).
                     tail = ctypes.create_string_buffer(_TRAILER_LEN)
-                    if self._dfs.read_obj_into(h, n, _TRAILER_LEN, tail) != _TRAILER_LEN:
-                        with self._lock:
-                            self._stats["load_no_trailer"] += 1
-                        return False
-                    magic, want, length = _TRAILER.unpack(tail.raw)
+                    got = self._dfs.read_obj_into(h, n, _TRAILER_LEN, tail)
+                    magic, want, length = (_TRAILER.unpack(tail.raw) if got == _TRAILER_LEN
+                                           else (b"", 0, -1))
                     if magic != _TRAILER_MAGIC or length != n:
+                        # Suspect as a CRC mismatch is: an object of the right
+                        # size with a bad trailer would otherwise be skipped
+                        # by every store and missed by every load.
                         with self._lock:
                             self._stats["load_no_trailer"] += 1
+                            self._suspect.add(key)
                         return False
                 got = self._dfs.read_obj_into(h, 0, n, dst)
             finally:
@@ -1140,9 +1158,13 @@ class DaosL2Adapter(L2AdapterInterface):
         self._meta.shutdown(wait=True)
         # What is still in the trash stays: its grace period is not over, and
         # the next reaper (another server's, or this one restarted) takes it.
+        # No timeout: the connection is released below, and a reaper still
+        # inside a DFS call would be using it. It checks _closing between
+        # entries, so this waits for one call at most -- as the pool
+        # shutdowns above wait for theirs.
         if self._reaper is not None:
             self._reaper_wake.set()
-            self._reaper.join(timeout=5.0)
+            self._reaper.join()
         for h in (self._root_h, self._trash_h):
             if h is not None:
                 try:

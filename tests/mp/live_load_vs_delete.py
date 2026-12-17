@@ -114,6 +114,14 @@ def race(cksum, grace):
             res["HIT_WRONG"] += 1
     a.close()
     b.close()
+    # A run that did not race is not a pass: every store must have worked,
+    # every trial must be accounted for, and both outcomes must have occurred
+    # (all hits means no delete landed in time, all misses means no read did).
+    done = res["hit_ok"] + res["miss"] + res["HIT_WRONG"]
+    if res["store_failed"] or done != T * N or not res["hit_ok"] or not res["miss"]:
+        print("NOT A VALID RUN: %d of %d trials raced, %d stores failed" % (
+            done, T * N, res["store_failed"]))
+        return 1
     return res["HIT_WRONG"]
 
 
