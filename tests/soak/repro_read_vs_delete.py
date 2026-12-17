@@ -167,6 +167,13 @@ def main():
         h0.remove(ROOT)
     except DaosError:
         pass
+    # A run that could not prepare its objects has not shown anything: no
+    # trial raced, or some were given up on, is a failed run, not a clean one.
+    raced = res["whole"] + res["short_0"] + res["full_length_wrong"] + res["short_partial"]
+    if res["write_gave_up"] or not raced:
+        print("NOT A VALID RUN: %d trials raced, %d writes given up" % (
+            raced, res["write_gave_up"]))
+        return 1
     return 1 if res["full_length_wrong"] or res["short_partial"] or res["error"] else 0
 
 

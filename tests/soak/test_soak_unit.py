@@ -273,6 +273,104 @@ def test_unexpected_exception_is_an_error():
     assert out["verdict"] == "FAILED" and out["checks"]["error"]["value"] >= 1
 
 
+def test_store_refused_without_an_exception_is_an_error():
+    """The adapter reports a failed store as 'not successful' and raises
+    nothing. A run in which every store was refused must not pass."""
+    be = FakeBackend()
+    be.refuse_put = True
+    out = run(be, cfg(race_frac=0.0, duration_s=0.6))
+    assert out["verdict"] == "FAILED" and out["checks"]["error"]["value"] > 0
+    assert out["totals"].get("put", 0) == 0
+
+    # ...unless the pool is short of space: then it is the brake's business.
+    be = FakeBackend()
+    space = {"v": (0.80, 0.80)}
+    eng = Soak(be, cfg(race_frac=0.0, duration_s=0.8, report_interval_s=60,
+                       target_bytes=1 << 30),          # never full: writers keep going
+               space_fn=lambda: space["v"], log=quiet)
+    # Runs out after the start-up check and long before the next periodic
+    # one: the refused store has to go and look for itself.
+    def run_out():
+        space.update(v=(0.80, 0.01))
+        be.refuse_put = True
+    threading.Timer(0.2, run_out).start()
+    out = eng.run()
+    assert out["verdict"] == "PASSED", out["checks"]
+    assert out["totals"].get("enospc", 0) >= 1 and out["totals"]["brake_pool"] >= 1, out["totals"]
+
+
+def test_probe_that_never_returns_is_hung_and_ends_the_run():
+    be = FakeBackend()
+    be.hang_probe = threading.Event()
+    try:
+        t0 = time.monotonic()
+        out = run(be, cfg(race_frac=0.0, op_timeout_s=0.4, duration_s=30))
+        assert time.monotonic() - t0 < 10, "must end by itself, long before the duration"
+        assert out["verdict"] == "FAILED" and out["checks"]["hung"]["value"] >= 1
+        assert out["stop_reason"] == "the probe call hung", out["stop_reason"]
+    finally:
+        be.hang_probe.set()
+
+
+def test_rescan_reports_a_vanished_object_as_lost_when_exclusive():
+    """With no reader to stumble on it and no delete to go looking, the
+    rescan is the only thing that can notice."""
+    old = int(time.time()) - 600
+    for exclusive, stolen, want in ((True, True, 1), (False, True, 0), (True, False, 0)):
+        be = FakeBackend()
+        keys = [((old << 32) | i, 64 * KIB) for i in range(4)]
+        for kid, size in keys:
+            be.files[(kid, size)] = bytes(content.build(kid, size))
+        eng = Soak(be, cfg(race_frac=0.0, exclusive=exclusive, readers=0, writers=0,
+                           target_bytes=64 << 20, duration_s=1.2), log=quiet)
+
+        def thief():
+            time.sleep(0.4)
+            if stolen:
+                with be.lock:
+                    del be.files[keys[0]]
+            else:
+                eng.do_delete(keys[0])               # our own: not a loss
+        threading.Thread(target=thief, daemon=True).start()
+        out = eng.run()
+        assert out["checks"]["lost"]["value"] == want, (exclusive, stolen, out["checks"])
+        assert out["verdict"] == ("FAILED" if want else "PASSED")
+
+
+def test_racing_read_waits_for_the_latency_brake_and_the_read_budget():
+    be = FakeBackend()
+    eng = Soak(be, cfg(), log=quiet)
+    eng.t0 = time.monotonic()
+    paid = []
+    real = eng.rp.before
+    eng.rp.before = lambda n: (paid.append(n), real(n))[1]
+    eng.throttle = 0.0
+    t = threading.Thread(target=eng.race_read_delete, daemon=True)
+    t.start()
+    time.sleep(0.5)
+    assert be.gets == 0 and be.puts == 0, "stopped by the brake: no I/O at all"
+    eng.throttle = 1.0
+    t.join(5)
+    assert be.gets == 1 and len(paid) == 1, (be.gets, paid)
+
+
+def test_racing_read_does_not_hide_a_store_that_came_up_short():
+    class Peered(FakeBackend):
+        peer_deletes = 0
+
+        def delete_as_peer(self, kid, size):
+            Peered.peer_deletes += 1
+            return self.delete(kid, size)
+    be = Peered()
+    eng = Soak(be, cfg(), log=quiet)
+    eng.t0 = time.monotonic()
+    be.tear_next_put = 1
+    eng.race_read_delete()
+    out = eng.summary()
+    assert out["checks"]["truncated"]["value"] == 1 and out["verdict"] == "FAILED"
+    assert Peered.peer_deletes == 0 and be.gets == 0, "the evidence is left where it is"
+
+
 def test_delete_refused_by_a_lock_is_not_a_loss():
     be = FakeBackend()
     be.busy_next_delete = 5
@@ -291,7 +389,10 @@ def test_content_speed_is_not_the_bottleneck():
     for i, b in enumerate(bufs):
         assert content.verify(i, size, b) is None
     one = (time.monotonic() - t0) / 4
-    assert size / one > 1e9, f"verify runs at {size / one / 1e9:.2f} GB/s"
+    # The rate is a property of the machine and of what else it is doing, so
+    # it only fails the run where someone asked: SOAK_PERF=1 on a quiet node.
+    if os.environ.get("SOAK_PERF") == "1":
+        assert size / one > 1e9, f"verify runs at {size / one / 1e9:.2f} GB/s"
 
 
 # -- brakes ------------------------------------------------------------------

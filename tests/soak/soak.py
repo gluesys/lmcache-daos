@@ -320,7 +320,7 @@ class Soak:
         return name
 
     # -- operations ----------------------------------------------------------
-    def do_put(self, key, pacer=True):
+    def do_put(self, key, pacer=True, may_fail=False):
         kid, size = key
         buf = content.build(kid, size, into=self._buf(size, "w"))
         if pacer:
@@ -336,7 +336,20 @@ class Soak:
             dt = time.monotonic() - t0
             self.inflight.pop(name, None)
         if not ok:
+            # The adapter turns every store exception into "not successful",
+            # so this is all that is left of one. Unexplained, it is an error:
+            # a run whose stores were all refused has verified nothing and
+            # must not pass. Explained is: the caller expects it and retries
+            # (the create burst), or the pool is short of space.
             self.count("put_failed")
+            if may_fail:
+                return False
+            if not self.pool_brake:
+                self._check_space()
+            if self.pool_brake:
+                self.count("enospc")
+            else:
+                self.fail("error", key, op="put", error="store reported failure")
             return False
         self.timing("put", dt)
         self.count("put")
@@ -510,7 +523,7 @@ class Soak:
 
         def one(key):
             barrier.wait(timeout=30)
-            if not self.do_put(key, pacer=False):
+            if not self.do_put(key, pacer=False, may_fail=True):
                 self.count("burst_put_failed")
                 if self.do_put(key, pacer=False):   # the mitigation is a retry
                     self.count("burst_retry_ok")
@@ -532,15 +545,32 @@ class Soak:
         at three seconds or more. Picking a live object instead -- tens of
         seconds old here -- ran 8,600 races without one and proved nothing.
         """
-        key = None
+        key = fresh = None
         if not self.pool_brake and not self.stop.is_set():
             fresh = (self._new_kid(), self._new_size())
-            if self.do_put(fresh):
-                key = fresh
-        if key is None:
+        else:
             key = self._pick()               # no room to write: an old one
-        if key is None:
+            if key is None:
+                return
+        # The read is paid for like any other -- the rate limit, and the
+        # latency brake's full stop -- and before the object is written, so
+        # that waiting for the budget does not age it.
+        self.rp.before((fresh or key)[1])
+        if self.stop.is_set():
             return
+        if fresh is not None:
+            if not self.do_put(fresh):
+                return
+            key = fresh
+            # A store that came up short would pass below for an ordinary
+            # miss, and the delete would then remove the evidence.
+            try:
+                have = self.be.stat(*key)
+            except Exception:
+                have = key[1]
+            if have is not None and have != key[1]:
+                self.fail("truncated", key, on_disk=have, seen="before the race")
+                return
         self.count("race_read_delete")
         # The delete has to land *inside* the read to matter; spread it over
         # the time a read takes rather than starting the two together.
@@ -622,15 +652,34 @@ class Soak:
                         and now - self.gone.get(key, -1e9) > 60):
                     self.live[key] = False
                     self.live_bytes += key[1]
-            if not first:
-                for key in [k for k in self.live if k not in seen
-                            and (k[0] >> 32) < time.time() - 60]:
+            missing = [] if first else [
+                k for k in self.live if k not in seen and k not in self.gone
+                and (k[0] >> 32) < time.time() - 60]
+            if not self.cfg.exclusive:
+                # Another node deleted them: that is its business.
+                for key in missing:
                     del self.live[key]
                     self.live_bytes -= key[1]
+                missing = []
             self.ver += 1
             for key in [k for k, t in self.gone.items() if now - t > 600]:
                 del self.gone[key]
             n, b = len(self.live), self.live_bytes
+        # Alone in the container, an object that is no longer listed is one
+        # nobody deleted. Look before saying so -- the listing is a moment
+        # old -- and leave alone what one of our own threads took meanwhile.
+        for key in missing:
+            try:
+                there = self.be.stat(*key) is not None
+            except Exception:
+                there = True
+            with self.lock:
+                if there or key in self.gone or key not in self.live:
+                    continue
+                del self.live[key]
+                self.live_bytes -= key[1]
+                self.ver += 1
+            self.fail("lost", key, note="was listed, is no longer; nobody deleted it")
         if first:
             self.event("adopted", objects=n, gib=round(b / GIB, 2))
 
@@ -705,6 +754,10 @@ class Soak:
                 self.fail("hung", key, op=op, thread=name,
                           seconds=round(now - t0, 1),
                           note="call has not returned; the thread is lost")
+                if op in ("probe", "rescan", "space"):
+                    # The brakes are fed by these. Without them the load would
+                    # run on blind, on whatever they said last.
+                    self.finish("the %s call hung" % op)
 
     def _proc(self):
         rss = 0
@@ -755,11 +808,13 @@ class Soak:
                  f"rss {rss // 1024} MiB fail {self.fail_n} thr {self.throttle}")
 
     def _monitor(self):
+        """Ends the run and notices calls that do not return. It makes no
+        call to the storage itself: when the storage stops answering, this
+        is the thread that has to go on running."""
         cfg = self.cfg
         nxt_report = self.t0 + cfg.report_interval_s
-        nxt_scan = self.t0 + cfg.rescan_interval_s
         while not self.stop.is_set():
-            self.sleep(cfg.probe_interval_s)
+            self.sleep(min(cfg.probe_interval_s, 1.0))
             now = time.monotonic()
             if cfg.stop_file and os.path.exists(cfg.stop_file):
                 self.finish("stop file")
@@ -768,14 +823,37 @@ class Soak:
             self._check_hung()
             if self.stop.is_set():
                 break
-            self._probe()
-            if now >= nxt_scan:
-                nxt_scan = now + cfg.rescan_interval_s
-                self.rescan()
             if now >= nxt_report:
                 nxt_report = now + cfg.report_interval_s
-                self._check_space()
                 self.report()
+
+    def _prober(self):
+        """Everything periodic that does talk to the storage: the latency
+        probe, the rescan, the space query. Each under the watchdog; if one
+        hangs, the monitor reports it and the load keeps the brakes it had."""
+        cfg = self.cfg
+        nxt_scan = self.t0 + cfg.rescan_interval_s
+        nxt_space = self.t0 + cfg.report_interval_s
+        while not self.stop.is_set():
+            self.sleep(cfg.probe_interval_s)
+            if self.stop.is_set():
+                break
+            self._probe()
+            now = time.monotonic()
+            if now >= nxt_scan:
+                nxt_scan = now + cfg.rescan_interval_s
+                name = self._guard("rescan", None)
+                try:
+                    self.rescan()
+                finally:
+                    self.inflight.pop(name, None)
+            if now >= nxt_space:
+                nxt_space = now + cfg.report_interval_s
+                name = self._guard("space", None)
+                try:
+                    self._check_space()
+                finally:
+                    self.inflight.pop(name, None)
 
     def finish(self, why):
         if not self.stop.is_set():
@@ -794,6 +872,7 @@ class Soak:
             self.event("space", pool_free=round(self.space[0], 4),
                        target_free_min=round(self.space[1], 4))
         threads = [threading.Thread(target=self._monitor, name="soak-monitor", daemon=True),
+                   threading.Thread(target=self._prober, name="soak-prober", daemon=True),
                    threading.Thread(target=self._deleter, name="soak-deleter", daemon=True)]
         threads += [threading.Thread(target=self._writer, name=f"soak-w{i}", daemon=True)
                     for i in range(cfg.writers)]

@@ -390,6 +390,8 @@ class FakeBackend(Backend):
         self.swap_next_get = 0         # return another object's bytes
         self.tear_next_put = 0         # store only half of the next N puts
         self.fail_put = None           # exception to raise from put
+        self.refuse_put = False        # put returns False, as the adapter does
+        self.hang_probe = None         # threading.Event to block probe on
         self.hang_get = None           # threading.Event to block get on
         self.noop_next_get = 0         # claim a hit but transfer nothing
         self.busy_next_delete = 0      # refuse the next N deletes, as a lock would
@@ -400,6 +402,8 @@ class FakeBackend(Backend):
     def put(self, kid, size, buf):
         if self.fail_put is not None:
             raise self.fail_put
+        if self.refuse_put:
+            return False
         with self.lock:
             self.puts += 1
             data = bytes(buf)
@@ -457,6 +461,8 @@ class FakeBackend(Backend):
             return list(self.files)
 
     def probe(self):
+        if self.hang_probe is not None:
+            self.hang_probe.wait()
         if self.probe_delay:
             time.sleep(self.probe_delay)
         return self.probe_delay, self.probe_delay
