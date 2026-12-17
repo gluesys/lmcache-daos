@@ -3,6 +3,9 @@
 """Two adapters on one root, as two cache servers share one container: one
 loads a key while the other deletes it. Needs a real DAOS container.
 
+Each key is stored a moment before the race on it, which is the only case
+the defect has been seen in (none in 28,800 races on objects 3 s or older).
+
 A load may hit or miss. It may never hit with bytes other than those stored.
 With a direct remove (GRACE=0) that happens about once in 500 overlapping
 loads: DAOS returns the full length with zero-filled chunks. With the

@@ -28,10 +28,15 @@ Design choices (see doc/MP-MODE-PLAN.md):
   hole?" from the highest chunk alone: if a remove lands between the fetches
   and the last chunk was fetched before it, the read returns every byte it
   was asked for with the punched chunks zero-filled (dc_array.c
-  check_short_read_cb; measured on DAOS 2.8.0 and 2.8.1, replicated or not,
-  about 1 read in 500 that races a delete). The lock below keeps this
-  server's ``delete()`` away from its own loads; nothing keeps another
-  server's eviction away, and it shares the container.
+  check_short_read_cb; measured on DAOS 2.8.0 and 2.8.1, replicated or not).
+  Seen only on an object written moments before: about 1 racing read in
+  1,000 at under a second old, 1 in 3,000 at one second, none in 28,800 at
+  three seconds or more (haetae, same write load at every age). Why age
+  matters is not established. An eviction normally removes objects far older
+  than that, so this is a narrow case -- but the wrong bytes arrive as a
+  hit, and avoiding it costs the load path nothing. The lock below keeps
+  this server's ``delete()`` away from its own loads; nothing keeps another
+  server's away, and it shares the container.
 * So nothing here removes an object a reader may hold. ``delete()`` renames
   it into ``<root>/.trash`` -- the directory entry moves, the object is not
   touched, a read already under way completes -- and a reaper removes trash
