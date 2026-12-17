@@ -278,8 +278,18 @@ vllm serve <model> --kv-transfer-config '{"kv_connector":"DaosMPConnector",
   다시 노출해 이를 우회한다.
 - **키 네임스페이스가 in-process 와 호환되지 않는다.** MP 모드는 서버가 blake3 로 토큰
   해시를 계산한다. `root`(위 예의 `/mp`)로 컨테이너 안에서 분리해 두는 것이 안전하다.
-- 파일 프레이밍도 다르다 — fs 어댑터처럼 **raw 페이로드만** 쓰고 절단 판정은 크기 비교로
-  한다(`verify_size`). 쓰기는 tmp → `dfs_sys_rename`.
+- 파일 프레이밍도 다르다 — 페이로드를 오프셋 0 부터 그대로 쓰고, 뒤에 16바이트
+  트레일러(표식·CRC-32·길이)를 붙인다. 절단은 크기 비교로(`verify_size`), 내용은 CRC 로
+  (`verify_checksum`, 기본 켬) 판정한다.
+- **길이 검사만으로는 부족하다.** 다른 캐시 서버가 객체를 지우는 순간과 읽기가 겹치면
+  DAOS 는 요청한 길이를 전부 돌려주면서 1 MiB 조각을 0 으로 채운다(2.8.0·2.8.1, 복제 여부
+  무관, 겹친 읽기 약 500 회에 1 회 — `tests/soak/repro_read_vs_delete.py`). CRC 가 맞지
+  않는 load 는 miss 로 처리하고 `load_checksum_mismatch` 로 센다. 비용은 해태 실측 load
+  16 스레드 −3 ~ −10 %, 1 스레드 −25 ~ −35 %(zlib-ng 기준; 구형 zlib 1.2.11 은 CRC 가
+  1 GB/s 라 더 크다).
+- `verify_checksum` 은 **같은 `root` 를 쓰는 모든 서버가 같은 값**이어야 한다. 두 레이아웃은
+  크기가 달라 서로의 객체를 miss 로 보고 다시 쓴다. 기존 캐시는 켠 뒤 miss 로 읽히며 다시
+  채워진다. `rank_guard` 에는 적용되지 않는다.
 - 기동 시 모든 타깃에 SX 프로브로 연결을 미리 맺는다(`probe_chunks`, 기본 64). 이것이
   없으면 store 직후 첫 대용량 load 가 ~15 s 멈추는 현상이 난다.
 

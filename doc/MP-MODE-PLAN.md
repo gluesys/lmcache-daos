@@ -40,7 +40,7 @@ doc/MP-MODE-PLAN.md (이 문서) → 결과는 deploy/README.md §11 로
 
 ```json
 {"type":"daos","pool":"attr1","container":"kvlmc5","root":"/mp",
- "workers":8,"max_capacity_gb":0,"verify_size":true}
+ "workers":8,"max_capacity_gb":0,"verify_size":true,"verify_checksum":true}
 ```
 
 `pool/container` 는 기존 커넥터의 `plugin://daos/<pool>/<cont>` 와 같은 대상이고, `root` 로 in-process
@@ -56,6 +56,12 @@ doc/MP-MODE-PLAN.md (이 문서) → 결과는 deploy/README.md §11 로
 fs 어댑터처럼 **raw 페이로드만** 저장한다. 레이아웃은 호출자(L1)가 이미 알고 있고, 절단 판정은
 `읽은 바이트 == len(byte_array)` 로 한다(`verify_size`). 기존 `[prefix 8B][meta][payload]` 는 in-process
 전용으로 남긴다. 쓰기는 `tmp 이름 → dfs_sys_rename`(부분 저장 노출 방지, 기존 T4 교훈).
+
+**개정(2026-12-17): 페이로드 뒤에 16바이트 트레일러(표식 `LDK1`·CRC-32·길이).** 길이 검사는
+"읽기 중 다른 서버가 삭제"를 못 잡는다 — DAOS 가 전체 길이를 돌려주면서 조각을 0 으로 채운다
+(해태·cxl2 재현, README 참고). load 는 트레일러를 먼저 읽고(없으면 miss), 페이로드를 L1 로 직접
+읽은 뒤 CRC 를 비교한다. 불일치한 키는 다음 store 가 크기가 같아도 다시 쓴다. `verify_checksum:
+false` 는 이전 레이아웃 그대로다.
 
 ### 2.4 실행 모델
 

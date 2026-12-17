@@ -18,12 +18,24 @@ writable memoryview) and writes from it -- no intermediate copy either way.
 
 Design choices (see doc/MP-MODE-PLAN.md):
 
-* One DFS object per (key): raw payload bytes only, no header. The layout is
-  known to the caller, so the only integrity check needed is *length*: a
-  lookup advertises a hit only if ``st_size`` equals the expected size, and a
-  load succeeds only if ``bytes read == len(buffer)``. A partially written
-  object therefore reads as a miss, never as garbage (the same guarantee the
-  in-process connector gets from its 8-byte prefix, at zero header cost).
+* One DFS object per (key): the raw payload, followed by a 16-byte trailer
+  (magic, CRC-32 of the payload, payload length). The payload still starts at
+  offset 0 and is read straight into L1.
+* Length is checked first, as before: a lookup advertises a hit only if
+  ``st_size`` equals the expected size plus the trailer, and a load succeeds
+  only if ``bytes read == len(buffer)``. A partially written object therefore
+  reads as a miss.
+* Length is not enough, which is what the trailer is for. A DFS read that
+  overlaps a remove of the same object returns *every byte it was asked for*
+  with whole chunks zero-filled (measured on DAOS 2.8.0 and 2.8.1, replicated
+  or not, about 1 read in 500 that races a delete:
+  tests/soak/repro_read_vs_delete.py). The lock below keeps this server's
+  ``delete()`` away from its own loads; nothing keeps another server's
+  eviction away, and it shares the container. So a load is a hit only if the
+  CRC of what arrived matches the one stored with it. ``verify_checksum:
+  false`` restores the bare-payload layout; every server on one ``root`` must
+  use the same setting, because the two layouts differ in size and each side
+  reads the other's objects as misses.
 * Idempotent store: an object that already exists with the right size is
   skipped. Writers race benignly; the last complete write wins and both are
   identical by construction (same key == same content).
@@ -47,8 +59,10 @@ import ctypes
 import logging
 import os
 import math
+import struct
 import threading
 import time
+import zlib
 from typing import Any, Callable, Dict, List, Optional
 
 from lmcache.logging import init_logger
@@ -84,6 +98,14 @@ ADAPTER_TYPE = "daos"
 # separator is unambiguous. '/' is legal in model names (HF ids) and would
 # create directories, so it is folded to '_'.
 _SEP = "@"
+
+
+# Trailer after the payload: magic, CRC-32 of the payload, payload length.
+# zlib's CRC-32 releases the GIL and runs at ~25 GB/s per thread on zlib-ng
+# (1 GB/s on zlib 1.2.11), against a link that gives one I/O thread 1-3 GB/s.
+_TRAILER = struct.Struct("<4sIQ")
+_TRAILER_MAGIC = b"LDK1"
+_TRAILER_LEN = _TRAILER.size
 
 
 def _key_to_name(key: ObjectKey) -> str:
@@ -197,7 +219,7 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
 
         {"type": "daos", "pool": "attr1", "container": "kvlmc5",
          "root": "/mp", "workers": 8, "max_capacity_gb": 0,
-         "verify_size": true}
+         "verify_size": true, "verify_checksum": true}
     """
 
     def __init__(
@@ -209,6 +231,7 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
         workers: int = 8,
         max_capacity_gb: float = 0.0,
         verify_size: bool = True,
+        verify_checksum: bool = True,
         # Defaulted off, which meant the status thread never started and a
         # default deployment reported nothing at all. 60 s is quiet enough to
         # leave on and frequent enough that an outage is noticed within a
@@ -227,6 +250,7 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
         self.workers = workers
         self.max_capacity_gb = max_capacity_gb
         self.verify_size = verify_size
+        self.verify_checksum = verify_checksum
         self.status_interval_s = status_interval_s
         self.task_workers = task_workers
         self.load_schedule = load_schedule
@@ -257,6 +281,9 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
         verify_size = d.get("verify_size", True)
         if not isinstance(verify_size, bool):
             raise ValueError("daos: 'verify_size' must be a boolean")
+        verify_checksum = d.get("verify_checksum", True)
+        if not isinstance(verify_checksum, bool):
+            raise ValueError("daos: 'verify_checksum' must be a boolean")
         status_interval = d.get("status_interval_s", 0)
         if not isinstance(status_interval, (int, float)) or status_interval < 0:
             raise ValueError("daos: 'status_interval_s' must be >= 0")
@@ -306,6 +333,7 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
             workers=workers,
             max_capacity_gb=float(cap),
             verify_size=verify_size,
+            verify_checksum=verify_checksum,
             status_interval_s=float(status_interval),
             task_workers=task_workers,
             load_schedule=load_schedule,
@@ -339,6 +367,12 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
             "eviction; 0 = unbounded (optional)\n"
             "- verify_size (bool): treat size mismatches as misses "
             "(optional, default true)\n"
+            "- verify_checksum (bool): store a CRC-32 trailer after each payload "
+            "and treat a load whose bytes do not match it as a miss (optional, "
+            "default true). Catches a read that raced another server's delete, "
+            "which DAOS returns at full length with zero-filled chunks. Every "
+            "server sharing a root must use the same value; not applied with "
+            "rank_guard\n"
             "- status_interval_s (number): log report_status() this often "
             "while active; 0 disables (optional). The MP server's own "
             "--enable-extra-logging needs observability, which the image lacks\n"
@@ -375,6 +409,18 @@ class DaosL2Adapter(L2AdapterInterface):
         self._config = config
         self._root = config.root
         self._verify_size = config.verify_size
+        # The guarded store moves whole objects at offset 0 through its own
+        # layout (payload akey + length akey); a trailer has nowhere to go
+        # there, and its read path is not the DFS one the defect was found in.
+        self._cksum = bool(config.verify_checksum) and not config.rank_guard
+        if config.verify_checksum and config.rank_guard:
+            logger.warning("daos: verify_checksum is not applied with rank_guard")
+        self._tail = _TRAILER_LEN if self._cksum else 0
+        # Keys whose stored bytes failed the checksum. The next store of one
+        # rewrites it instead of skipping "already there with the right
+        # size", so an object that is wrong at rest gets repaired.
+        self._suspect: set = set()
+        self._rewritten: set = set()
 
         if dfs_factory is None and config.rank_guard:
             # As in DaosConnector: rank_guard logs breaker transitions, zombie
@@ -456,6 +502,10 @@ class DaosL2Adapter(L2AdapterInterface):
             "store_failed_keys": 0, "lookup_tasks": 0, "lookup_hits": 0,
             "lookup_misses": 0, "load_tasks": 0, "load_ok": 0,
             "load_failed": 0, "deleted": 0, "errors": 0,
+            # Misses by design, not errors: bytes that arrived at full length
+            # and failed the CRC, and objects with no (or a foreign) trailer.
+            "load_checksum_mismatch": 0, "load_no_trailer": 0,
+            "store_rewritten": 0,
             "load_bytes": 0, "load_seconds": 0.0, "lookup_seconds": 0.0,
             "store_bytes": 0, "store_seconds": 0.0,
             # Counts alone cannot tell an outage from an idle node: when DAOS
@@ -482,10 +532,10 @@ class DaosL2Adapter(L2AdapterInterface):
             self._status_thread.start()
         logger.info(
             "DaosL2Adapter: pool=%s container=%s root=%s workers=%d "
-            "capacity=%d verify_size=%s schedule=%s rank_guard=%s",
+            "capacity=%d verify_size=%s verify_checksum=%s schedule=%s rank_guard=%s",
             config.pool, config.container, self._root, config.workers,
-            self._max_capacity_bytes, self._verify_size, config.load_schedule,
-            config.rank_guard,
+            self._max_capacity_bytes, self._verify_size, self._cksum,
+            config.load_schedule, config.rank_guard,
         )
 
     def _warm_up(self) -> None:
@@ -586,23 +636,43 @@ class DaosL2Adapter(L2AdapterInterface):
         return tid
 
     def _store_one(self, item) -> int:
-        """Returns bytes written (>0), 0 if skipped (already present), -1 on error."""
+        """Returns payload bytes written (>0), 0 if skipped (already present),
+        -1 on error. Sizes reported upward are payload sizes throughout; the
+        trailer is this module's business."""
         key, obj = item
         path = self._path(key)
         try:
             src, n = self._cbuf(obj)
             have = self._dfs.stat_size(path)
-            if have == n:
+            with self._lock:
+                suspect = key in self._suspect
+            if have == n + self._tail and not suspect:
                 return 0
+            if have is not None and have != n + self._tail:
+                # Another size: torn, or the other layout. The create below
+                # does not truncate, so a longer object would keep its length
+                # and never pass the size check again.
+                self._dfs.remove(path)
             h = self._dfs.open_rdwr_create(path)
             try:
                 wrote = self._dfs.write_obj_from(h, 0, n, src)
+                if wrote == n and self._cksum:
+                    # After the payload: the trailer is the commit record.
+                    tail = (ctypes.c_char * _TRAILER_LEN).from_buffer_copy(
+                        _TRAILER.pack(_TRAILER_MAGIC, zlib.crc32(obj.byte_array), n))
+                    if self._dfs.write_obj_from(h, n, _TRAILER_LEN, tail) != _TRAILER_LEN:
+                        wrote = -1
             finally:
                 self._dfs.close_obj(h)
             if wrote != n:
                 logger.warning("daos store short write %s: %d/%d", path, wrote, n)
                 self._dfs.remove(path)
                 return -1
+            if suspect:
+                with self._lock:
+                    self._suspect.discard(key)
+                    self._rewritten.add(key)
+                    self._stats["store_rewritten"] += 1
             return n
         except (DaosError, OSError, ValueError) as e:
             logger.warning("daos store failed %s: %s", path, e)
@@ -625,8 +695,15 @@ class DaosL2Adapter(L2AdapterInterface):
                     self._stats["store_skipped"] += 1
                 else:
                     total += r
-                    stored_keys.append(key)
-                    sizes.append(r)
+                    with self._lock:
+                        in_place = key in self._rewritten
+                        self._rewritten.discard(key)
+                    if not in_place:
+                        # A repair of an object already there is bytes moved
+                        # but no new usage: announcing it again would count
+                        # the key twice against the capacity.
+                        stored_keys.append(key)
+                        sizes.append(r)
         except Exception as e:
             logger.exception("daos store task %d failed", tid)
             success = False
@@ -679,7 +756,7 @@ class DaosL2Adapter(L2AdapterInterface):
             return False
         if size is None:
             return False
-        if expected is not None and size != expected:
+        if expected is not None and size != expected + self._tail:
             return False
         return True
 
@@ -737,13 +814,36 @@ class DaosL2Adapter(L2AdapterInterface):
         path = self._path(key)
         try:
             dst, n = self._cbuf(obj)
+            want = None
             h = self._dfs.open_rdonly(path)
             try:
+                if self._cksum:
+                    # Trailer first: 16 bytes decide whether the payload is
+                    # worth reading at all (gone, or the bare-payload layout).
+                    tail = ctypes.create_string_buffer(_TRAILER_LEN)
+                    if self._dfs.read_obj_into(h, n, _TRAILER_LEN, tail) != _TRAILER_LEN:
+                        with self._lock:
+                            self._stats["load_no_trailer"] += 1
+                        return False
+                    magic, want, length = _TRAILER.unpack(tail.raw)
+                    if magic != _TRAILER_MAGIC or length != n:
+                        with self._lock:
+                            self._stats["load_no_trailer"] += 1
+                        return False
                 got = self._dfs.read_obj_into(h, 0, n, dst)
             finally:
                 self._dfs.close_obj(h)
             if got != n:
                 logger.warning("daos load short read %s: %d/%d", path, got, n)
+                return False
+            if want is not None and zlib.crc32(obj.byte_array) != want:
+                # Full length, wrong bytes. Usually a remove that overlapped
+                # this read (the object is on its way out anyway); if it is
+                # wrong at rest instead, the next store rewrites it.
+                logger.warning("daos load checksum mismatch %s (%d bytes): miss", path, n)
+                with self._lock:
+                    self._stats["load_checksum_mismatch"] += 1
+                    self._suspect.add(key)
                 return False
             return True
         except (DaosError, OSError, ValueError) as e:
@@ -819,11 +919,14 @@ class DaosL2Adapter(L2AdapterInterface):
                     continue
                 if self._dfs.remove(path):
                     deleted.append(key)
-                    sizes.append(size)
+                    # payload size, as the store reported it
+                    sizes.append(size - self._tail if size > self._tail else size)
             except (DaosError, OSError) as e:
                 logger.warning("daos delete failed %s: %s", path, e)
                 self._note_error("delete", e)
         if deleted:
+            with self._lock:
+                self._suspect.difference_update(deleted)
             self._stats["deleted"] += len(deleted)
             self._note_ok()
             self._notify_keys_deleted(deleted, sizes)
@@ -838,6 +941,7 @@ class DaosL2Adapter(L2AdapterInterface):
                     "container": self._config.container,
                     "root": self._root,
                     "workers": self._config.workers,
+                    "verify_checksum": self._cksum,
                     "inflight_tasks": self._inflight,
                     "locked_keys": len(self._locks),
                     "bytes_used": self._total_bytes_used,

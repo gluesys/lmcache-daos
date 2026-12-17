@@ -122,12 +122,12 @@ def wait_result(fn, tid, fd):
     return res
 
 
-def make(schedule="fifo"):
+def make(schedule="fifo", dfs=None, **extra):
     cfg = DaosL2AdapterConfig.from_dict(
-        {"type": "daos", "pool": "p", "container": "c", "root": "/mp",
-         "workers": 4, "max_capacity_gb": 1, "load_schedule": schedule}
+        dict({"type": "daos", "pool": "p", "container": "c", "root": "/mp",
+              "workers": 4, "max_capacity_gb": 1, "load_schedule": schedule}, **extra)
     )
-    dfs = FakeDfs()
+    dfs = dfs or FakeDfs()
     ad = DaosL2Adapter(cfg, dfs_factory=lambda: dfs)
     # The constructor writes, reads and removes a per-process SX warm-up
     # probe; nothing of it may remain, so the object counts below are exact.
@@ -208,6 +208,117 @@ def test_idempotent_store_and_size_check():
     assert not bm.test(0)
     ad.close()
 
+
+
+def _store(ad, keys, objs):
+    tid = ad.submit_store_task(keys, objs)
+    wait_fd(ad.get_store_event_fd())
+    return ad.pop_completed_store_tasks()[tid]
+
+
+def _load(ad, keys, objs):
+    tid = ad.submit_load_task(keys, objs)
+    return wait_result(ad.query_load_result, tid, ad.get_load_event_fd())
+
+
+def _lookup(ad, keys, n):
+    layout = MemoryLayoutDesc(shapes=[torch.Size([n])], dtypes=[torch.uint8])
+    tid = ad.submit_lookup_and_lock_task(keys, layout)
+    bm = wait_result(ad.query_lookup_and_lock_result, tid, ad.get_lookup_and_lock_event_fd())
+    ad.submit_unlock(keys)
+    return bm
+
+
+def test_full_length_read_with_a_hole_is_a_miss():
+    """What DAOS returns when another server removes the object mid-read:
+    every byte asked for, one chunk of them zero. Length says hit."""
+    ad, dfs = make()
+    n = 1 << 16
+    k = key(4)
+    payload = bytes(range(256)) * (n // 256)
+    assert _store(ad, [k], [FakeObj(n, payload)]).is_successful()
+    path = next(iter(dfs.files))
+    assert len(dfs.files[path]) == n + 16, "payload + trailer"
+    assert ad.get_usage().total_bytes_used == n, "accounting stays in payload bytes"
+
+    dst = FakeObj(n)
+    assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == payload
+
+    dfs.files[path][8192:12288] = bytes(4096)          # the hole
+    assert _lookup(ad, [k], n).test(0), "size is still right"
+    assert not _load(ad, [k], [FakeObj(n)]).test(0)
+    st = ad.report_status()
+    assert st["load_checksum_mismatch"] == 1 and st["verify_checksum"] is True
+    assert st["errors"] == 0 and st["healthy"] is True, "a miss, not an outage"
+
+    # Wrong at rest: the next store must rewrite, not skip on size.
+    r = _store(ad, [k], [FakeObj(n, payload)])
+    assert r.is_successful() and r.bytes_transferred() == n
+    assert ad.report_status()["store_rewritten"] == 1
+    dst = FakeObj(n)
+    assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == payload
+    assert _store(ad, [k], [FakeObj(n, payload)]).bytes_transferred() == 0, "skips again"
+    ad.delete([k])
+    assert not dfs.files and ad.get_usage().total_bytes_used == 0
+    ad.close()
+
+
+def test_damaged_trailer_is_a_miss():
+    ad, dfs = make()
+    n = 4096
+    k = key(5)
+    _store(ad, [k], [FakeObj(n, b"q" * n)])
+    path = next(iter(dfs.files))
+    dfs.files[path][n:n + 16] = bytes(16)              # a hole over the trailer
+    assert not _load(ad, [k], [FakeObj(n)]).test(0)
+    assert ad.report_status()["load_no_trailer"] == 1
+    ad.close()
+
+
+def test_bare_payload_objects_are_misses_and_get_replaced():
+    """Objects written with verify_checksum off (or by an older adapter) have
+    no trailer: unverifiable, so a miss -- and the store that follows the
+    miss replaces them. The reverse direction likewise."""
+    dfs = FakeDfs()
+    old, _ = make(dfs=dfs, verify_checksum=False)
+    n = 4096
+    k = key(6)
+    _store(old, [k], [FakeObj(n, b"o" * n)])
+    path = next(iter(dfs.files))
+    assert len(dfs.files[path]) == n, "bare payload when off"
+    dst = FakeObj(n)
+    assert _load(old, [k], [dst]).test(0) and bytes(dst.buf) == b"o" * n
+
+    new, _ = make(dfs=dfs)
+    assert not _lookup(new, [k], n).test(0)
+    assert not _load(new, [k], [FakeObj(n)]).test(0)
+    assert _store(new, [k], [FakeObj(n, b"o" * n)]).bytes_transferred() == n
+    assert len(dfs.files[path]) == n + 16
+    assert _lookup(new, [k], n).test(0) and _load(new, [k], [FakeObj(n)]).test(0)
+
+    assert not _lookup(old, [k], n).test(0), "the other layout is a miss here too"
+    assert _store(old, [k], [FakeObj(n, b"o" * n)]).bytes_transferred() == n
+    assert len(dfs.files[path]) == n, "replaced, not left longer"
+    old.close()
+    new.close()
+
+
+def test_checksum_is_not_applied_with_rank_guard():
+    cfg = DaosL2AdapterConfig.from_dict(
+        {"type": "daos", "pool": "p", "container": "c", "rank_guard": True})
+    ad = DaosL2Adapter(cfg, dfs_factory=FakeDfs)
+    assert ad.report_status()["verify_checksum"] is False
+    n = 1024
+    _store(ad, [key(7)], [FakeObj(n, b"g" * n)])
+    assert [len(b) for b in ad._dfs.files.values()] == [n]
+    ad.close()
+    try:
+        DaosL2AdapterConfig.from_dict(
+            {"type": "daos", "pool": "p", "container": "c", "verify_checksum": 1})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("verify_checksum must be a boolean")
 
 
 def test_lookup_with_group_layout_dict():
