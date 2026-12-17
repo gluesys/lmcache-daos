@@ -18,24 +18,32 @@ writable memoryview) and writes from it -- no intermediate copy either way.
 
 Design choices (see doc/MP-MODE-PLAN.md):
 
-* One DFS object per (key): the raw payload, followed by a 16-byte trailer
-  (magic, CRC-32 of the payload, payload length). The payload still starts at
-  offset 0 and is read straight into L1.
-* Length is checked first, as before: a lookup advertises a hit only if
-  ``st_size`` equals the expected size plus the trailer, and a load succeeds
-  only if ``bytes read == len(buffer)``. A partially written object therefore
-  reads as a miss.
-* Length is not enough, which is what the trailer is for. A DFS read that
-  overlaps a remove of the same object returns *every byte it was asked for*
-  with whole chunks zero-filled (measured on DAOS 2.8.0 and 2.8.1, replicated
-  or not, about 1 read in 500 that races a delete:
-  tests/soak/repro_read_vs_delete.py). The lock below keeps this server's
-  ``delete()`` away from its own loads; nothing keeps another server's
-  eviction away, and it shares the container. So a load is a hit only if the
-  CRC of what arrived matches the one stored with it. ``verify_checksum:
-  false`` restores the bare-payload layout; every server on one ``root`` must
-  use the same setting, because the two layouts differ in size and each side
-  reads the other's objects as misses.
+* One DFS object per (key): raw payload bytes only, no header. The layout is
+  known to the caller, so length is the integrity check for a *store*: a
+  lookup advertises a hit only if ``st_size`` equals the expected size, and a
+  load succeeds only if ``bytes read == len(buffer)``. A partially written
+  object therefore reads as a miss.
+* Length says nothing about a *remove*. A DFS read is one fetch per chunk
+  with no snapshot across them, and the array layer decides "short read or
+  hole?" from the highest chunk alone: if a remove lands between the fetches
+  and the last chunk was fetched before it, the read returns every byte it
+  was asked for with the punched chunks zero-filled (dc_array.c
+  check_short_read_cb; measured on DAOS 2.8.0 and 2.8.1, replicated or not,
+  about 1 read in 500 that races a delete). The lock below keeps this
+  server's ``delete()`` away from its own loads; nothing keeps another
+  server's eviction away, and it shares the container.
+* So nothing here removes an object a reader may hold. ``delete()`` renames
+  it into ``<root>/.trash`` -- the directory entry moves, the object is not
+  touched, a read already under way completes -- and a reaper removes trash
+  entries ``delete_grace_s`` (default 60) after they got there. A path opened
+  after the rename is simply absent: a miss. The load path pays nothing.
+  Every server sharing a root must run this; one that removes directly
+  brings the race back for the others.
+* ``verify_checksum`` (default off) adds a 16-byte trailer (magic, CRC-32,
+  length) after the payload and makes a load a hit only if the CRC matches.
+  For a container something else may delete from (an operator, a cleanup
+  job): it costs a pass over every loaded byte, 3-35 % of load throughput.
+  The two layouts differ in size, so servers on one root must agree.
 * Idempotent store: an object that already exists with the right size is
   skipped. Writers race benignly; the last complete write wins and both are
   identical by construction (same key == same content).
@@ -219,7 +227,8 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
 
         {"type": "daos", "pool": "attr1", "container": "kvlmc5",
          "root": "/mp", "workers": 8, "max_capacity_gb": 0,
-         "verify_size": true, "verify_checksum": true}
+         "verify_size": true, "delete_grace_s": 60,
+         "verify_checksum": false}
     """
 
     def __init__(
@@ -231,7 +240,8 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
         workers: int = 8,
         max_capacity_gb: float = 0.0,
         verify_size: bool = True,
-        verify_checksum: bool = True,
+        verify_checksum: bool = False,
+        delete_grace_s: float = 60.0,
         # Defaulted off, which meant the status thread never started and a
         # default deployment reported nothing at all. 60 s is quiet enough to
         # leave on and frequent enough that an outage is noticed within a
@@ -251,6 +261,7 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
         self.max_capacity_gb = max_capacity_gb
         self.verify_size = verify_size
         self.verify_checksum = verify_checksum
+        self.delete_grace_s = delete_grace_s
         self.status_interval_s = status_interval_s
         self.task_workers = task_workers
         self.load_schedule = load_schedule
@@ -281,9 +292,12 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
         verify_size = d.get("verify_size", True)
         if not isinstance(verify_size, bool):
             raise ValueError("daos: 'verify_size' must be a boolean")
-        verify_checksum = d.get("verify_checksum", True)
+        verify_checksum = d.get("verify_checksum", False)
         if not isinstance(verify_checksum, bool):
             raise ValueError("daos: 'verify_checksum' must be a boolean")
+        grace = d.get("delete_grace_s", 60)
+        if not isinstance(grace, (int, float)) or isinstance(grace, bool) or grace < 0:
+            raise ValueError("daos: 'delete_grace_s' must be >= 0")
         status_interval = d.get("status_interval_s", 0)
         if not isinstance(status_interval, (int, float)) or status_interval < 0:
             raise ValueError("daos: 'status_interval_s' must be >= 0")
@@ -334,6 +348,7 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
             max_capacity_gb=float(cap),
             verify_size=verify_size,
             verify_checksum=verify_checksum,
+            delete_grace_s=float(grace),
             status_interval_s=float(status_interval),
             task_workers=task_workers,
             load_schedule=load_schedule,
@@ -367,10 +382,16 @@ class DaosL2AdapterConfig(L2AdapterConfigBase):
             "eviction; 0 = unbounded (optional)\n"
             "- verify_size (bool): treat size mismatches as misses "
             "(optional, default true)\n"
+            "- delete_grace_s (number): delete() renames the object into "
+            "<root>/.trash and removes it this many seconds later (optional, "
+            "default 60; 0 removes at once). A DAOS read that overlaps a remove "
+            "returns full length with zero-filled chunks; the rename leaves "
+            "reads under way intact. Space comes back after the grace period. "
+            "Every server sharing a root must use it; not applied with rank_guard\n"
             "- verify_checksum (bool): store a CRC-32 trailer after each payload "
             "and treat a load whose bytes do not match it as a miss (optional, "
-            "default true). Catches a read that raced another server's delete, "
-            "which DAOS returns at full length with zero-filled chunks. Every "
+            "default false). For a container that something other than these "
+            "servers deletes from; costs 3-35 % of load throughput. Every "
             "server sharing a root must use the same value; not applied with "
             "rank_guard\n"
             "- status_interval_s (number): log report_status() this often "
@@ -486,6 +507,26 @@ class DaosL2Adapter(L2AdapterInterface):
                       if config.load_schedule == "fair" else None)
         self._warm_up()
 
+        # Deferred delete (module docstring). Needs rename, which the guarded
+        # store's dkey namespace does not have.
+        self._grace = 0.0
+        self._trash = (self._root if self._root != "/" else "") + "/.trash"
+        self._trash_seq = 0
+        self._trash_id = os.urandom(4).hex()     # pids repeat across hosts
+        self._root_h = self._trash_h = None
+        self._reaper = None
+        self._reaper_wake = threading.Event()
+        if config.delete_grace_s > 0 and not config.rank_guard:
+            if hasattr(self._dfs, "move") and hasattr(self._dfs, "lookup"):
+                self._dfs.mkdir_p(self._trash)
+                self._root_h = self._dfs.lookup(self._root)
+                self._trash_h = self._dfs.lookup(self._trash)
+                self._grace = float(config.delete_grace_s)
+            else:
+                logger.warning("daos: backend has no rename; delete_grace_s not applied")
+        elif config.delete_grace_s > 0:
+            logger.warning("daos: delete_grace_s is not applied with rank_guard")
+
         self._store_efd = create_event_notifier()
         self._lookup_efd = create_event_notifier()
         self._load_efd = create_event_notifier()
@@ -506,6 +547,9 @@ class DaosL2Adapter(L2AdapterInterface):
             # and failed the CRC, and objects with no (or a foreign) trailer.
             "load_checksum_mismatch": 0, "load_no_trailer": 0,
             "store_rewritten": 0,
+            # Deferred delete: renamed into the trash / removed from it by
+            # this server (another server may reap what this one trashed).
+            "trashed": 0, "reaped": 0,
             "load_bytes": 0, "load_seconds": 0.0, "lookup_seconds": 0.0,
             "store_bytes": 0, "store_seconds": 0.0,
             # Counts alone cannot tell an outage from an idle node: when DAOS
@@ -523,6 +567,10 @@ class DaosL2Adapter(L2AdapterInterface):
             "last_error_at": 0.0,
         }
         self._closing = False
+        if self._grace > 0:
+            self._reaper = threading.Thread(target=self._reap_loop,
+                                            name="daos-l2-reaper", daemon=True)
+            self._reaper.start()
         self._status_thread = None
         if config.status_interval_s > 0:
             self._status_thread = threading.Thread(
@@ -532,9 +580,10 @@ class DaosL2Adapter(L2AdapterInterface):
             self._status_thread.start()
         logger.info(
             "DaosL2Adapter: pool=%s container=%s root=%s workers=%d "
-            "capacity=%d verify_size=%s verify_checksum=%s schedule=%s rank_guard=%s",
+            "capacity=%d verify_size=%s delete_grace_s=%g verify_checksum=%s "
+            "schedule=%s rank_guard=%s",
             config.pool, config.container, self._root, config.workers,
-            self._max_capacity_bytes, self._verify_size, self._cksum,
+            self._max_capacity_bytes, self._verify_size, self._grace, self._cksum,
             config.load_schedule, config.rank_guard,
         )
 
@@ -623,6 +672,63 @@ class DaosL2Adapter(L2AdapterInterface):
         n = len(mv)
         return (ctypes.c_char * n).from_buffer(mv), n
 
+    # -- deferred delete ----------------------------------------------------
+    def _discard(self, path: str) -> bool:
+        """Take ``path`` out of the namespace without touching its object.
+        True if it was there. With no grace period this is a plain remove."""
+        if self._grace <= 0:
+            return self._dfs.remove(path)
+        with self._lock:
+            self._trash_seq += 1
+            seq = self._trash_seq
+        # The time it was trashed is in the name, so any server -- or this
+        # one after a restart -- can tell when it is due. No original name:
+        # key names run up to the 255-byte limit already.
+        name = "%x.%s.%x" % (int(time.time()), self._trash_id, seq)
+        try:
+            self._dfs.move(self._root_h, path.rsplit("/", 1)[1], self._trash_h, name)
+        except OSError as e:
+            if e.errno == 2:                 # another server got there first
+                return False
+            raise
+        with self._lock:
+            self._stats["trashed"] += 1
+        return True
+
+    def _reap_once(self) -> int:
+        """Remove trash entries older than the grace period, whoever put them
+        there. Returns how many this call removed."""
+        now = time.time()
+        n = 0
+        for name in list(self._dfs.iterdir(self._trash)):
+            try:
+                born = int(name.split(".", 1)[0], 16)
+            except ValueError:
+                continue                     # not ours to judge
+            if now - born < self._grace:
+                continue
+            try:
+                if self._dfs.remove(self._trash + "/" + name):
+                    n += 1
+            except (DaosError, OSError) as e:
+                logger.warning("daos trash reap failed %s: %s", name, e)
+                self._note_error("delete", e)
+        if n:
+            with self._lock:
+                self._stats["reaped"] += n
+        return n
+
+    def _reap_loop(self) -> None:
+        # Often enough that space returns within ~1.25 grace periods, never a
+        # busy loop, never slower than 15 s.
+        interval = min(max(self._grace / 4.0, 0.05), 15.0)
+        while not self._closing:
+            try:
+                self._reap_once()
+            except Exception as e:  # pragma: no cover - keep the reaper alive
+                logger.warning("daos trash scan failed: %s", e)
+            self._reaper_wake.wait(interval)
+
     def _map(self, fn, items):
         """Run ``fn`` over ``items`` on the pool; return results in order."""
         return list(self._pool.map(fn, items))
@@ -651,8 +757,9 @@ class DaosL2Adapter(L2AdapterInterface):
             if have is not None and have != n + self._tail:
                 # Another size: torn, or the other layout. The create below
                 # does not truncate, so a longer object would keep its length
-                # and never pass the size check again.
-                self._dfs.remove(path)
+                # and never pass the size check again. Another server may be
+                # reading it, so it goes the way a delete does.
+                self._discard(path)
             h = self._dfs.open_rdwr_create(path)
             try:
                 wrote = self._dfs.write_obj_from(h, 0, n, src)
@@ -666,7 +773,7 @@ class DaosL2Adapter(L2AdapterInterface):
                 self._dfs.close_obj(h)
             if wrote != n:
                 logger.warning("daos store short write %s: %d/%d", path, wrote, n)
-                self._dfs.remove(path)
+                self._discard(path)
                 return -1
             if suspect:
                 with self._lock:
@@ -917,7 +1024,7 @@ class DaosL2Adapter(L2AdapterInterface):
                 size = self._dfs.stat_size(path)
                 if size is None:
                     continue
-                if self._dfs.remove(path):
+                if self._discard(path):
                     deleted.append(key)
                     # payload size, as the store reported it
                     sizes.append(size - self._tail if size > self._tail else size)
@@ -942,6 +1049,7 @@ class DaosL2Adapter(L2AdapterInterface):
                     "root": self._root,
                     "workers": self._config.workers,
                     "verify_checksum": self._cksum,
+                    "delete_grace_s": self._grace,
                     "inflight_tasks": self._inflight,
                     "locked_keys": len(self._locks),
                     "bytes_used": self._total_bytes_used,
@@ -1020,6 +1128,17 @@ class DaosL2Adapter(L2AdapterInterface):
         self._tasks.shutdown(wait=True)
         self._pool.shutdown(wait=True)
         self._meta.shutdown(wait=True)
+        # What is still in the trash stays: its grace period is not over, and
+        # the next reaper (another server's, or this one restarted) takes it.
+        if self._reaper is not None:
+            self._reaper_wake.set()
+            self._reaper.join(timeout=5.0)
+        for h in (self._root_h, self._trash_h):
+            if h is not None:
+                try:
+                    self._dfs.release(h)
+                except Exception:  # pragma: no cover
+                    pass
         try:
             self._dfs.close()
         except Exception:  # pragma: no cover

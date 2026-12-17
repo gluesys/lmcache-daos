@@ -24,6 +24,7 @@ import os
 import select
 import sys
 import threading
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -85,6 +86,23 @@ class FakeDfs:
         with self.lock:
             return self.files.pop(path, None) is not None
 
+    def lookup(self, path, flags=0):
+        return path
+
+    def release(self, h):
+        pass
+
+    def move(self, parent, name, new_parent, new_name):
+        with self.lock:
+            if parent + "/" + name not in self.files:
+                raise OSError(2, "ENOENT", name)
+            self.files[new_parent + "/" + new_name] = self.files.pop(parent + "/" + name)
+
+    def iterdir(self, path="/"):
+        with self.lock:
+            return [p[len(path) + 1:] for p in self.files
+                    if p.startswith(path + "/") and "/" not in p[len(path) + 1:]]
+
     def close(self):
         pass
 
@@ -124,8 +142,11 @@ def wait_result(fn, tid, fd):
 
 def make(schedule="fifo", dfs=None, **extra):
     cfg = DaosL2AdapterConfig.from_dict(
+        # delete_grace_s 0 unless a test asks: the older tests count files
+        # right after a delete.
         dict({"type": "daos", "pool": "p", "container": "c", "root": "/mp",
-              "workers": 4, "max_capacity_gb": 1, "load_schedule": schedule}, **extra)
+              "workers": 4, "max_capacity_gb": 1, "load_schedule": schedule,
+              "delete_grace_s": 0}, **extra)
     )
     dfs = dfs or FakeDfs()
     ad = DaosL2Adapter(cfg, dfs_factory=lambda: dfs)
@@ -232,7 +253,7 @@ def _lookup(ad, keys, n):
 def test_full_length_read_with_a_hole_is_a_miss():
     """What DAOS returns when another server removes the object mid-read:
     every byte asked for, one chunk of them zero. Length says hit."""
-    ad, dfs = make()
+    ad, dfs = make(verify_checksum=True)
     n = 1 << 16
     k = key(4)
     payload = bytes(range(256)) * (n // 256)
@@ -264,7 +285,7 @@ def test_full_length_read_with_a_hole_is_a_miss():
 
 
 def test_damaged_trailer_is_a_miss():
-    ad, dfs = make()
+    ad, dfs = make(verify_checksum=True)
     n = 4096
     k = key(5)
     _store(ad, [k], [FakeObj(n, b"q" * n)])
@@ -280,7 +301,7 @@ def test_bare_payload_objects_are_misses_and_get_replaced():
     no trailer: unverifiable, so a miss -- and the store that follows the
     miss replaces them. The reverse direction likewise."""
     dfs = FakeDfs()
-    old, _ = make(dfs=dfs, verify_checksum=False)
+    old, _ = make(dfs=dfs)
     n = 4096
     k = key(6)
     _store(old, [k], [FakeObj(n, b"o" * n)])
@@ -289,7 +310,7 @@ def test_bare_payload_objects_are_misses_and_get_replaced():
     dst = FakeObj(n)
     assert _load(old, [k], [dst]).test(0) and bytes(dst.buf) == b"o" * n
 
-    new, _ = make(dfs=dfs)
+    new, _ = make(dfs=dfs, verify_checksum=True)
     assert not _lookup(new, [k], n).test(0)
     assert not _load(new, [k], [FakeObj(n)]).test(0)
     assert _store(new, [k], [FakeObj(n, b"o" * n)]).bytes_transferred() == n
@@ -303,11 +324,85 @@ def test_bare_payload_objects_are_misses_and_get_replaced():
     new.close()
 
 
+def test_delete_renames_into_the_trash_and_reaps_after_the_grace_period():
+    """A read under way holds the object, not the name: delete() may take the
+    name at once but must leave the object alone until no read can hold it."""
+    ad, dfs = make(delete_grace_s=0.4)
+    n = 4096
+    ks = [key(8), key(9)]
+    _store(ad, ks, [FakeObj(n, b"a" * n), FakeObj(n, b"b" * n)])
+    assert ad.get_usage().total_bytes_used == 2 * n
+    ad.delete(ks)
+    live = [p for p in dfs.files if "/.trash/" not in p]
+    trash = [p for p in dfs.files if p.startswith("/mp/.trash/")]
+    assert live == [] and len(trash) == 2, "gone from the namespace, bytes still there"
+    assert sorted(bytes(dfs.files[p][:1]) for p in trash) == [b"a", b"b"]
+    assert ad.get_usage().total_bytes_used == 0
+    assert not _lookup(ad, ks, n).test(0) and not _load(ad, [ks[0]], [FakeObj(n)]).test(0)
+    st = ad.report_status()
+    assert st["trashed"] == 2 and st["deleted"] == 2 and st["delete_grace_s"] == 0.4
+
+    ad.delete(ks)                                   # already gone: nothing to do
+    assert ad.report_status()["trashed"] == 2
+
+    # The same key stored again is a new object; the old one is still trash.
+    _store(ad, [ks[0]], [FakeObj(n, b"c" * n)])
+    assert _load(ad, [ks[0]], [FakeObj(n)]).test(0)
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and any("/.trash/" in p for p in dfs.files):
+        time.sleep(0.05)
+    assert not any("/.trash/" in p for p in dfs.files), "reaped after the grace period"
+    assert len(dfs.files) == 1 and ad.report_status()["reaped"] == 2
+    ad.close()
+
+
+def test_trash_left_by_another_server_is_reaped_only_when_due():
+    dfs = FakeDfs()
+    dfs.files["/mp/.trash/%x.deadbeef.1" % int(time.time() - 3600)] = bytearray(b"old")
+    dfs.files["/mp/.trash/%x.deadbeef.2" % int(time.time())] = bytearray(b"fresh")
+    dfs.files["/mp/.trash/not-a-trash-name"] = bytearray(b"?")
+    ad, _ = make(dfs=dfs, delete_grace_s=30)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and len(dfs.files) == 3:
+        time.sleep(0.05)
+    assert sorted(bytes(v) for v in dfs.files.values()) == [b"?", b"fresh"]
+    ad.close()
+    assert len(dfs.files) == 2, "close() leaves what is not due"
+
+
+def test_a_replaced_object_goes_through_the_trash_too():
+    ad, dfs = make(delete_grace_s=30)
+    n = 2048
+    k = key(10)
+    _store(ad, [k], [FakeObj(n, b"x" * n)])
+    path = next(p for p in dfs.files if "/.trash/" not in p)
+    del dfs.files[path][n // 2:]                    # torn
+    _store(ad, [k], [FakeObj(n, b"x" * n)])
+    assert len(dfs.files[path]) == n
+    assert [len(v) for p, v in dfs.files.items() if "/.trash/" in p] == [n // 2]
+    ad.close()
+
+
+def test_defaults():
+    cfg = DaosL2AdapterConfig.from_dict({"type": "daos", "pool": "p", "container": "c"})
+    assert cfg.delete_grace_s == 60.0 and cfg.verify_checksum is False
+    for bad in ({"delete_grace_s": -1}, {"delete_grace_s": True}, {"delete_grace_s": "1"}):
+        try:
+            DaosL2AdapterConfig.from_dict(
+                dict({"type": "daos", "pool": "p", "container": "c"}, **bad))
+        except ValueError:
+            continue
+        raise AssertionError("accepted %r" % bad)
+
+
 def test_checksum_is_not_applied_with_rank_guard():
     cfg = DaosL2AdapterConfig.from_dict(
-        {"type": "daos", "pool": "p", "container": "c", "rank_guard": True})
+        {"type": "daos", "pool": "p", "container": "c", "rank_guard": True,
+         "verify_checksum": True})
     ad = DaosL2Adapter(cfg, dfs_factory=FakeDfs)
     assert ad.report_status()["verify_checksum"] is False
+    assert ad.report_status()["delete_grace_s"] == 0.0
     n = 1024
     _store(ad, [key(7)], [FakeObj(n, b"g" * n)])
     assert [len(b) for b in ad._dfs.files.values()] == [n]
