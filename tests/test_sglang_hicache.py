@@ -218,7 +218,11 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         self.assertEqual(st.batch_set_v1(keys, idx_write), [True, True, True])
         # Second identical write is idempotently skipped
         self.assertEqual(st.batch_set_v1(keys, idx_write), [True, True, True])
-        self.assertEqual(st.get_stats()["set_skipped"], 3)
+        self.assertEqual(st.report_stats()["set_skipped"], 3)
+        self.assertEqual(st.report_stats()["by_pool"]["kv"]["set_pages"], 3)
+        metrics = st.get_stats()
+        self.assertIsNotNone(metrics)
+        self.assertEqual(metrics.backup_pgs, [3])
 
         # Exists checks contiguous prefix
         self.assertEqual(st.batch_exists(["k0", "k1", "k2", "k_missing"]), 3)

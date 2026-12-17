@@ -187,7 +187,12 @@ class DaosHiCacheStorage(HiCacheStorage):
             "set_bytes": 0,
             "set_seconds": 0.0,
             "errors": 0,
+            "by_pool": {},
         }
+        self._prefetch_pgs: List[int] = []
+        self._prefetch_bandwidth: List[float] = []
+        self._backup_pgs: List[int] = []
+        self._backup_bandwidth: List[float] = []
 
         self._owns_dfs = dfs is None
         self._dfs = (
@@ -611,11 +616,21 @@ class DaosHiCacheStorage(HiCacheStorage):
         moved_bytes = sum(nb for ok, nb in outcomes if ok)
         moved_pages = sum(1 for ok, nb in outcomes if ok and nb > 0)
         with self._lock:
+            ps = self._stats["by_pool"].setdefault(
+                pool_name, {"get_pages": 0, "get_bytes": 0, "set_pages": 0, "set_bytes": 0}
+            )
             if read:
                 self._stats["get_pages"] += moved_pages
                 self._stats["get_misses"] += sum(1 for ok in results if not ok)
                 self._stats["get_bytes"] += moved_bytes
                 self._stats["get_seconds"] += elapsed
+                ps["get_pages"] += moved_pages
+                ps["get_bytes"] += moved_bytes
+                if self.enable_storage_metrics and moved_pages > 0:
+                    self._prefetch_pgs.append(moved_pages)
+                    self._prefetch_bandwidth.append(
+                        moved_bytes / 1e9 / max(elapsed, 1e-9)
+                    )
             else:
                 self._stats["set_pages"] += moved_pages
                 self._stats["set_skipped"] += sum(
@@ -623,6 +638,13 @@ class DaosHiCacheStorage(HiCacheStorage):
                 )
                 self._stats["set_bytes"] += moved_bytes
                 self._stats["set_seconds"] += elapsed
+                ps["set_pages"] += moved_pages
+                ps["set_bytes"] += moved_bytes
+                if self.enable_storage_metrics and moved_pages > 0:
+                    self._backup_pgs.append(moved_pages)
+                    self._backup_bandwidth.append(
+                        moved_bytes / 1e9 / max(elapsed, 1e-9)
+                    )
         return results
 
     # -- HiCacheStorage v1 / v2 / generic interface ---------------------------
@@ -831,9 +853,10 @@ class DaosHiCacheStorage(HiCacheStorage):
         except Exception as e:
             logger.warning("DaosHiCacheStorage clear(%s) failed: %s", self._ns_dir, e)
 
-    def get_stats(self) -> Dict[str, Any]:
+    def report_stats(self) -> Dict[str, Any]:
         with self._lock:
             st = dict(self._stats)
+            st["by_pool"] = {k: dict(v) for k, v in self._stats["by_pool"].items()}
         if st["get_seconds"] > 0:
             st["get_gbps"] = round(st["get_bytes"] / 1e9 / st["get_seconds"], 3)
         if st["set_seconds"] > 0:
@@ -841,11 +864,31 @@ class DaosHiCacheStorage(HiCacheStorage):
         st["namespace"] = self._ns_dir
         return st
 
+    def get_stats(self):
+        if not self.enable_storage_metrics:
+            return None
+        try:
+            from sglang.srt.observability.metrics_collector import StorageMetrics
+        except ImportError:
+            return None
+        with self._lock:
+            metrics = StorageMetrics(
+                prefetch_pgs=self._prefetch_pgs,
+                backup_pgs=self._backup_pgs,
+                prefetch_bandwidth=self._prefetch_bandwidth,
+                backup_bandwidth=self._backup_bandwidth,
+            )
+            self._prefetch_pgs = []
+            self._backup_pgs = []
+            self._prefetch_bandwidth = []
+            self._backup_bandwidth = []
+        return metrics
+
     def close(self) -> None:
         if self._closed:
             return
         self._closed = True
-        logger.info("DaosHiCacheStorage closing stats=%s", self.get_stats())
+        logger.info("DaosHiCacheStorage closing stats=%s", self.report_stats())
         self._executor.shutdown(wait=True)
         self._release_ns_dir_obj()
         if self._owns_dfs:
