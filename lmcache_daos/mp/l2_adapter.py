@@ -457,6 +457,7 @@ class DaosL2Adapter(L2AdapterInterface):
         # size", so an object that is wrong at rest gets repaired.
         self._suspect: set = set()
         self._rewritten: set = set()
+        self._storing: Dict[Any, threading.Event] = {}
 
         if dfs_factory is None and config.rank_guard:
             # As in DaosConnector: rank_guard logs breaker transitions, zombie
@@ -763,6 +764,29 @@ class DaosL2Adapter(L2AdapterInterface):
         """Returns payload bytes written (>0), 0 if skipped (already present),
         -1 on error. Sizes reported upward are payload sizes throughout; the
         trailer is this module's business."""
+        key = item[0]
+        # One store of a key at a time in this server. An object has its final
+        # size before its payload is all there (always with the trailer, and
+        # without it whenever the last chunk lands first), so a second store
+        # that only looked at the size would report "already present" for an
+        # object the first may yet fail to finish and take away. It waits and
+        # then looks. Two *servers* storing one key can still do this to each
+        # other; the cost is a miss on a key one of them was told is stored.
+        while True:
+            with self._lock:
+                other = self._storing.get(key)
+                if other is None:
+                    mine = self._storing[key] = threading.Event()
+                    break
+            other.wait()
+        try:
+            return self._store_one_exclusive(item)
+        finally:
+            with self._lock:
+                del self._storing[key]
+            mine.set()
+
+    def _store_one_exclusive(self, item) -> int:
         key, obj = item
         path = self._path(key)
         try:
@@ -804,8 +828,15 @@ class DaosL2Adapter(L2AdapterInterface):
             if suspect:
                 with self._lock:
                     self._suspect.discard(key)
-                    self._rewritten.add(key)
                     self._stats["store_rewritten"] += 1
+                    if have == n + self._tail:
+                        # Repaired where it stood: the usage it was announced
+                        # with still stands, and _execute_store must not
+                        # announce it again. An object of another size was
+                        # *replaced* (bare payload, another layout, torn) and
+                        # is announced like any new one -- this server may
+                        # never have counted it at all.
+                        self._rewritten.add(key)
             return n
         except (DaosError, OSError, ValueError) as e:
             logger.warning("daos store failed %s: %s", path, e)

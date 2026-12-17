@@ -320,20 +320,54 @@ def test_second_store_of_a_key_leaves_the_first_ones_object_alone():
             go.wait(5)
         return real(h, offset, length, src)
     dfs.write_obj_from = slow
-    first = threading.Thread(target=lambda: _store_raw(ad, k, n))
+    out = {}
+    first = threading.Thread(target=lambda: out.update(a=ad._store_one((k, FakeObj(n, b"s" * n)))))
+    second = threading.Thread(target=lambda: out.update(b=ad._store_one((k, FakeObj(n, b"s" * n)))))
     first.start()
     assert in_payload.wait(5)
-    assert ad._store_one((k, FakeObj(n, b"s" * n))) == 0, "already there at full size: skip"
+    second.start()
+    time.sleep(0.3)
+    assert "b" not in out, "the object has its final size, but is not stored yet"
     go.set()
     first.join(5)
+    second.join(5)
+    assert out == {"a": n, "b": 0}, out
     assert not any("/.trash/" in p for p in dfs.files), "nothing was moved away"
     dst = FakeObj(n)
     assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
     ad.close()
 
 
-def _store_raw(ad, k, n):
-    assert ad._store_one((k, FakeObj(n, b"s" * n))) == n
+def test_second_store_does_not_report_success_for_an_object_the_first_fails_on():
+    for cksum in (True, False):
+        dfs = FakeDfs()
+        ad, _ = make(dfs=dfs, verify_checksum=cksum)
+        n = 4096
+        k = key(13)
+        in_payload, go = threading.Event(), threading.Event()
+        real = dfs.write_obj_from
+
+        def torn(h, offset, length, src):
+            if offset == 0 and not in_payload.is_set():
+                in_payload.set()
+                go.wait(5)
+                return real(h, offset, length // 2, src)   # the first one's: short
+            return real(h, offset, length, src)
+        dfs.write_obj_from = torn
+        out = {}
+        first = threading.Thread(target=lambda: out.update(a=ad._store_one((k, FakeObj(n, b"s" * n)))))
+        second = threading.Thread(target=lambda: out.update(b=ad._store_one((k, FakeObj(n, b"s" * n)))))
+        first.start()
+        assert in_payload.wait(5)
+        second.start()
+        time.sleep(0.2)
+        go.set()
+        first.join(5)
+        second.join(5)
+        assert out == {"a": -1, "b": n}, out           # it wrote the object itself
+        dst = FakeObj(n)
+        assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
+        ad.close()
 
 
 def test_a_reaper_with_a_shorter_grace_period_waits_for_the_deleters():
@@ -401,6 +435,20 @@ def test_bare_payload_objects_are_misses_and_get_replaced():
     assert _store(new, [k], [FakeObj(n, b"o" * n)]).bytes_transferred() == n
     assert len(dfs.files[path]) == n + 16
     assert _lookup(new, [k], n).test(0) and _load(new, [k], [FakeObj(n)]).test(0)
+    assert new.get_usage().total_bytes_used == n, "a replacement is this server's to count"
+
+    # The same with the size check off: lookup takes the bare object for a
+    # hit, load finds no trailer, and the store that replaces it is counted.
+    loose, _ = make(dfs=dfs, verify_checksum=True, verify_size=False)
+    k2 = key(14)
+    _store(old, [k2], [FakeObj(n, b"p" * n)])
+    assert _lookup(loose, [k2], n).test(0)
+    assert not _load(loose, [k2], [FakeObj(n)]).test(0)
+    assert _store(loose, [k2], [FakeObj(n, b"p" * n)]).bytes_transferred() == n
+    assert loose.get_usage().total_bytes_used == n
+    loose.delete([k2])
+    assert loose.get_usage().total_bytes_used == 0
+    loose.close()
 
     assert not _lookup(old, [k], n).test(0), "the other layout is a miss here too"
     assert _store(old, [k], [FakeObj(n, b"o" * n)]).bytes_transferred() == n
