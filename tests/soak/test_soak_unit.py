@@ -215,7 +215,19 @@ def test_read_that_transfers_nothing_is_corrupt():
     k = 3 << 32
     be.files[(k, 64 * KIB)] = bytes(content.build(k, 64 * KIB))
     eng = Soak(be, cfg(writers=0, readers=1, race_frac=0.0, duration_s=1.0), log=quiet)
-    threading.Timer(0.4, lambda: setattr(be, "noop_next_get", 1)).start()
+    # The third read into the buffer is the empty one: by then the buffer
+    # holds this object's bytes from the reads before. Counted, not timed --
+    # a timer lost the race with the end of the run on a stalled CI runner.
+    real, seen = be.get, []
+
+    def get(kid, size, buf=None):
+        if buf is not None:
+            seen.append(1)
+            if len(seen) == 3:
+                be.noop_next_get = 1
+        return real(kid, size, buf)
+
+    be.get = get
     out = eng.run()
     assert out["totals"]["get"] > 2
     assert out["verdict"] == "FAILED" and out["checks"]["corrupt"]["value"] == 1
