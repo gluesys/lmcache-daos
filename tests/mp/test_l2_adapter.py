@@ -24,6 +24,7 @@ import os
 import select
 import sys
 import threading
+import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 
@@ -72,6 +73,8 @@ class FakeDfs:
         data = ctypes.string_at(src, length)
         with self.lock:
             buf = self.files[h]
+            if len(buf) < offset:                      # sparse, as a file is
+                buf.extend(bytes(offset - len(buf)))
             buf[offset:offset + length] = data
         return length
 
@@ -84,6 +87,23 @@ class FakeDfs:
     def remove(self, path):
         with self.lock:
             return self.files.pop(path, None) is not None
+
+    def lookup(self, path, flags=0):
+        return path
+
+    def release(self, h):
+        pass
+
+    def move(self, parent, name, new_parent, new_name):
+        with self.lock:
+            if parent + "/" + name not in self.files:
+                raise OSError(2, "ENOENT", name)
+            self.files[new_parent + "/" + new_name] = self.files.pop(parent + "/" + name)
+
+    def iterdir(self, path="/"):
+        with self.lock:
+            return [p[len(path) + 1:] for p in self.files
+                    if p.startswith(path + "/") and "/" not in p[len(path) + 1:]]
 
     def close(self):
         pass
@@ -122,12 +142,15 @@ def wait_result(fn, tid, fd):
     return res
 
 
-def make(schedule="fifo"):
+def make(schedule="fifo", dfs=None, **extra):
     cfg = DaosL2AdapterConfig.from_dict(
-        {"type": "daos", "pool": "p", "container": "c", "root": "/mp",
-         "workers": 4, "max_capacity_gb": 1, "load_schedule": schedule}
+        # delete_grace_s 0 unless a test asks: the older tests count files
+        # right after a delete.
+        dict({"type": "daos", "pool": "p", "container": "c", "root": "/mp",
+              "workers": 4, "max_capacity_gb": 1, "load_schedule": schedule,
+              "delete_grace_s": 0}, **extra)
     )
-    dfs = FakeDfs()
+    dfs = dfs or FakeDfs()
     ad = DaosL2Adapter(cfg, dfs_factory=lambda: dfs)
     # The constructor writes, reads and removes a per-process SX warm-up
     # probe; nothing of it may remain, so the object counts below are exact.
@@ -208,6 +231,475 @@ def test_idempotent_store_and_size_check():
     assert not bm.test(0)
     ad.close()
 
+
+
+def _store(ad, keys, objs):
+    tid = ad.submit_store_task(keys, objs)
+    wait_fd(ad.get_store_event_fd())
+    return ad.pop_completed_store_tasks()[tid]
+
+
+def _load(ad, keys, objs):
+    tid = ad.submit_load_task(keys, objs)
+    return wait_result(ad.query_load_result, tid, ad.get_load_event_fd())
+
+
+def _lookup(ad, keys, n):
+    layout = MemoryLayoutDesc(shapes=[torch.Size([n])], dtypes=[torch.uint8])
+    tid = ad.submit_lookup_and_lock_task(keys, layout)
+    bm = wait_result(ad.query_lookup_and_lock_result, tid, ad.get_lookup_and_lock_event_fd())
+    ad.submit_unlock(keys)
+    return bm
+
+
+def test_full_length_read_with_a_hole_is_a_miss():
+    """What DAOS returns when another server removes the object mid-read:
+    every byte asked for, one chunk of them zero. Length says hit."""
+    ad, dfs = make(verify_checksum=True)
+    n = 1 << 16
+    k = key(4)
+    payload = bytes(range(256)) * (n // 256)
+    assert _store(ad, [k], [FakeObj(n, payload)]).is_successful()
+    path = next(iter(dfs.files))
+    assert len(dfs.files[path]) == n + 16, "payload + trailer"
+    assert ad.get_usage().total_bytes_used == n, "accounting stays in payload bytes"
+
+    dst = FakeObj(n)
+    assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == payload
+
+    dfs.files[path][8192:12288] = bytes(4096)          # the hole
+    assert _lookup(ad, [k], n).test(0), "size is still right"
+    assert not _load(ad, [k], [FakeObj(n)]).test(0)
+    st = ad.report_status()
+    assert st["load_checksum_mismatch"] == 1 and st["verify_checksum"] is True
+    assert st["errors"] == 0 and st["healthy"] is True, "a miss, not an outage"
+
+    # Wrong at rest: the next store must rewrite, not skip on size.
+    r = _store(ad, [k], [FakeObj(n, payload)])
+    assert r.is_successful() and r.bytes_transferred() == n
+    assert ad.report_status()["store_rewritten"] == 1
+    dst = FakeObj(n)
+    assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == payload
+    assert _store(ad, [k], [FakeObj(n, payload)]).bytes_transferred() == 0, "skips again"
+    ad.delete([k])
+    assert not dfs.files and ad.get_usage().total_bytes_used == 0
+    ad.close()
+
+
+def test_damaged_trailer_is_a_miss():
+    ad, dfs = make(verify_checksum=True)
+    n = 4096
+    k = key(5)
+    _store(ad, [k], [FakeObj(n, b"q" * n)])
+    path = next(iter(dfs.files))
+    dfs.files[path][n:n + 16] = bytes(16)              # a hole over the trailer
+    assert not _load(ad, [k], [FakeObj(n)]).test(0)
+    assert ad.report_status()["load_no_trailer"] == 1
+    # Right size, bad trailer: the next store must repair it, not skip it.
+    assert _store(ad, [k], [FakeObj(n, b"q" * n)]).bytes_transferred() == n
+    dst = FakeObj(n)
+    assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"q" * n
+    assert ad.report_status()["store_rewritten"] == 1
+    ad.close()
+
+
+def _wait_stores(ad, tids, timeout=5.0):
+    done, end = {}, time.time() + timeout
+    while time.time() < end and not all(t in done for t in tids):
+        done.update(ad.pop_completed_store_tasks())
+        time.sleep(0.01)
+    return done
+
+
+def test_later_stores_of_a_key_are_put_off_and_hold_no_worker():
+    """An object has its final size before its payload is all there, so a
+    second store that only looked at the size would call it stored. It is put
+    off until the first is done -- without sitting on a thread that loads of
+    other keys need."""
+    for cksum in (True, False):
+        dfs = FakeDfs()
+        ad, _ = make(dfs=dfs, verify_checksum=cksum, delete_grace_s=30)
+        n = 4096
+        k, other = key(11), key(15)
+        _store(ad, [other], [FakeObj(n, b"z" * n)])
+        in_payload, go = threading.Event(), threading.Event()
+        real = dfs.write_obj_from
+
+        def slow(h, offset, length, src):
+            if offset == 0 and not in_payload.is_set():
+                in_payload.set()                       # first store, mid-way
+                go.wait(5)
+            return real(h, offset, length, src)
+        dfs.write_obj_from = slow
+        first = ad.submit_store_task([k], [FakeObj(n, b"s" * n)])
+        assert in_payload.wait(5)
+        # more of them than there are workers of either kind
+        later = [ad.submit_store_task([k], [FakeObj(n, b"s" * n)]) for _ in range(12)]
+        time.sleep(0.3)
+        assert not ad.pop_completed_store_tasks(), "final size, but not stored yet"
+        dst = FakeObj(n)
+        assert _load(ad, [other], [dst]).test(0) and bytes(dst.buf) == b"z" * n, \
+            "a load of another key gets through meanwhile"
+        go.set()
+        done = _wait_stores(ad, [first] + later)
+        assert done[first].is_successful() and done[first].bytes_transferred() == n
+        assert all(done[t].is_successful() and done[t].bytes_transferred() == 0 for t in later)
+        assert not any("/.trash/" in p for p in dfs.files), "nothing was moved away"
+        assert ad.report_status()["store_deferred"] >= 12
+        assert ad.get_usage().total_bytes_used == 2 * n
+        dst = FakeObj(n)
+        assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
+        ad.close()
+
+
+def test_second_store_does_not_report_success_for_an_object_the_first_fails_on():
+    for cksum in (True, False):
+        dfs = FakeDfs()
+        ad, _ = make(dfs=dfs, verify_checksum=cksum)
+        n = 4096
+        k = key(13)
+        in_payload, go = threading.Event(), threading.Event()
+        real = dfs.write_obj_from
+
+        def torn(h, offset, length, src):
+            if offset == 0 and not in_payload.is_set():
+                in_payload.set()
+                go.wait(5)
+                return real(h, offset, length // 2, src)   # the first one's: short
+            return real(h, offset, length, src)
+        dfs.write_obj_from = torn
+        first = ad.submit_store_task([k], [FakeObj(n, b"s" * n)])
+        assert in_payload.wait(5)
+        second = ad.submit_store_task([k], [FakeObj(n, b"s" * n)])
+        time.sleep(0.2)
+        go.set()
+        done = _wait_stores(ad, [first, second])
+        assert not done[first].is_successful()
+        assert done[second].is_successful() and done[second].bytes_transferred() == n, \
+            "it wrote the object itself"
+        dst = FakeObj(n)
+        assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
+        assert ad.get_usage().total_bytes_used == n
+        ad.close()
+
+
+def test_replacing_an_object_this_server_counted_does_not_count_it_twice():
+    dfs = FakeDfs()
+    ad, _ = make(dfs=dfs, verify_checksum=True)
+    n = 4096
+    k = key(16)
+    _store(ad, [k], [FakeObj(n, b"u" * n)])
+    path = next(iter(dfs.files))
+    del dfs.files[path][n:]                            # the trailer cut off
+    assert not _load(ad, [k], [FakeObj(n)]).test(0)
+    assert _store(ad, [k], [FakeObj(n, b"u" * n)]).bytes_transferred() == n
+    assert ad.get_usage().total_bytes_used == n, "replaced, not added"
+    assert _load(ad, [k], [FakeObj(n)]).test(0)
+    ad.delete([k])
+    assert ad.get_usage().total_bytes_used == 0
+
+    # A delete that fails changes nothing: the key stays counted once, through
+    # a repair of the object and to the delete that does work.
+    ad2, dfs2 = make(verify_checksum=True, delete_grace_s=30)
+    _store(ad2, [k], [FakeObj(n, b"u" * n)])
+    real_move, failed = dfs2.move, []
+
+    def move(*a, **kw):
+        if not failed:
+            failed.append(1)
+            raise OSError(5, "Input/output error")
+        return real_move(*a, **kw)
+    dfs2.move = move
+    ad2.delete([k])
+    path2 = next(p for p in dfs2.files if "/.trash/" not in p)
+    assert failed and ad2.get_usage().total_bytes_used == n, "still there, still counted"
+    dfs2.files[path2][n:n + 16] = bytes(16)            # same size, trailer damaged
+    assert not _load(ad2, [k], [FakeObj(n)]).test(0)
+    assert _store(ad2, [k], [FakeObj(n, b"u" * n)]).bytes_transferred() == n
+    assert ad2.get_usage().total_bytes_used == n
+    ad2.delete([k])
+    assert ad2.get_usage().total_bytes_used == 0
+    ad2.close()
+
+    # A store of the key while its delete is between the move and the
+    # accounting: put off until the delete is done, then counted as new.
+    ad3, dfs3 = make(delete_grace_s=30)
+    _store(ad3, [k], [FakeObj(n, b"u" * n)])
+    moved, go = threading.Event(), threading.Event()
+    real_move3 = dfs3.move
+
+    def move3(*a, **kw):
+        r = real_move3(*a, **kw)
+        moved.set()
+        go.wait(5)
+        return r
+    dfs3.move = move3
+    deleter = threading.Thread(target=ad3.delete, args=([k],))
+    deleter.start()
+    assert moved.wait(5)
+    tid = ad3.submit_store_task([k], [FakeObj(n, b"v" * n)])
+    time.sleep(0.2)
+    assert not ad3.pop_completed_store_tasks(), "not before the delete has settled"
+    go.set()
+    deleter.join(5)
+    done = _wait_stores(ad3, [tid])
+    assert done[tid].is_successful() and done[tid].bytes_transferred() == n
+    dst = FakeObj(n)
+    assert _load(ad3, [k], [dst]).test(0) and bytes(dst.buf) == b"v" * n
+    assert ad3.get_usage().total_bytes_used == n
+    dfs3.move = real_move3
+    ad3.delete([k])
+    assert ad3.get_usage().total_bytes_used == 0
+    ad3.close()
+
+    # The other way round: an eviction of A while a batch holding A and a new
+    # B is being stored. The delete is not dropped; it runs after the batch.
+    ad4, dfs4 = make(delete_grace_s=30)
+    a_key, b_key = key(17), key(18)
+    _store(ad4, [a_key], [FakeObj(n, b"a" * n)])
+    in_b, go4 = threading.Event(), threading.Event()
+    real_w = dfs4.write_obj_from
+
+    def write4(h, offset, length, src):
+        if not in_b.is_set():                          # the only write: A is skipped
+            in_b.set()
+            go4.wait(5)
+        return real_w(h, offset, length, src)
+    dfs4.write_obj_from = write4
+    tid = ad4.submit_store_task([a_key, b_key], [FakeObj(n, b"a" * n), FakeObj(n, b"b" * n)])
+    assert in_b.wait(5)
+    ad4.delete([a_key])
+    assert ad4.report_status()["delete_deferred"] == 1
+    go4.set()
+    done = _wait_stores(ad4, [tid])
+    assert done[tid].is_successful() and done[tid].bytes_transferred() == n
+    end = time.time() + 5
+    while time.time() < end and ad4.get_usage().total_bytes_used != n:
+        time.sleep(0.01)
+    assert ad4.get_usage().total_bytes_used == n, "B's payload only"
+    assert not _lookup(ad4, [a_key], n).test(0) and _lookup(ad4, [b_key], n).test(0)
+    ad4.close()
+
+    # ...and a store of A accepted after that delete comes after it, however
+    # late the delete gets going: it writes A anew, and A stays.
+    ad5, dfs5 = make(delete_grace_s=30)
+    _store(ad5, [a_key], [FakeObj(n, b"a" * n)])
+    in_b5, go5, go_del = threading.Event(), threading.Event(), threading.Event()
+    real_w5, real_del = dfs5.write_obj_from, ad5._delete_claimed
+
+    def write5(h, offset, length, src):
+        if not in_b5.is_set():
+            in_b5.set()
+            go5.wait(5)
+        return real_w5(h, offset, length, src)
+
+    def slow_delete(todo):
+        go_del.wait(5)                                 # the delete worker starts late
+        return real_del(todo)
+    dfs5.write_obj_from = write5
+    batch = ad5.submit_store_task([a_key, b_key], [FakeObj(n, b"a" * n), FakeObj(n, b"b" * n)])
+    assert in_b5.wait(5)
+    ad5._delete_claimed = slow_delete
+    ad5.delete([a_key])
+    again = ad5.submit_store_task([a_key], [FakeObj(n, b"A" * n)])
+    go5.set()
+    assert batch in _wait_stores(ad5, [batch])
+    time.sleep(0.3)
+    assert again not in ad5.pop_completed_store_tasks(), "not ahead of the delete"
+    go_del.set()
+    done = _wait_stores(ad5, [again])
+    assert done[again].is_successful() and done[again].bytes_transferred() == n
+    assert _lookup(ad5, [a_key], n).test(0) and _lookup(ad5, [b_key], n).test(0)
+    dst = FakeObj(n)
+    assert _load(ad5, [a_key], [dst]).test(0) and bytes(dst.buf) == b"A" * n
+    assert ad5.get_usage().total_bytes_used == 2 * n
+    ad5.close()
+
+    # Deleted by another server meanwhile: evicting it here gives the usage back.
+    _store(ad, [k], [FakeObj(n, b"u" * n)])
+    del dfs.files[next(p for p in dfs.files if "/.trash/" not in p)]
+    ad.delete([k])
+    assert ad.get_usage().total_bytes_used == 0
+    ad.close()
+
+
+def test_a_reaper_with_a_shorter_grace_period_waits_for_the_deleters():
+    dfs = FakeDfs()
+    slow, _ = make(dfs=dfs, delete_grace_s=10)
+    n = 1024
+    _store(slow, [key(12)], [FakeObj(n, b"t" * n)])
+    quick, _ = make(dfs=dfs, delete_grace_s=0.2)      # its reaper scans every 50 ms
+    slow.delete([key(12)])
+    time.sleep(1.0)
+    assert [p for p in dfs.files if "/.trash/" in p], "10 s entry outlives a 0.2 s reaper"
+    assert quick.report_status()["reaped"] == 0
+    quick.close()
+    slow.close()
+
+
+def test_close_waits_for_the_reaper_before_releasing_the_connection():
+    dfs = FakeDfs()
+    dfs.files["/mp/.trash/%x.deadbeef.1" % int((time.time() - 3600) * 1000)] = bytearray(b"x")
+    dfs.files["/mp/.trash/%x.deadbeef.2" % int((time.time() - 3600) * 1000)] = bytearray(b"y")
+    in_remove, go, order = threading.Event(), threading.Event(), []
+    real_remove, real_close = dfs.remove, dfs.close
+
+    def remove(path):
+        if "/.trash/" not in path:                     # the start-up probe's
+            return real_remove(path)
+        in_remove.set()
+        go.wait(5)
+        order.append("remove")
+        return real_remove(path)
+
+    def close():
+        order.append("close")
+        return real_close()
+    dfs.remove, dfs.close = remove, close
+    ad, _ = make(dfs=dfs, delete_grace_s=30)
+    assert in_remove.wait(5)
+    closer = threading.Thread(target=ad.close)
+    closer.start()
+    time.sleep(0.3)
+    assert order == [], "close() must not release the connection under a DFS call"
+    go.set()
+    closer.join(10)
+    assert order == ["remove", "close"], order         # and no second remove after it
+
+
+
+def test_bare_payload_objects_are_misses_and_get_replaced():
+    """Objects written with verify_checksum off (or by an older adapter) have
+    no trailer: unverifiable, so a miss -- and the store that follows the
+    miss replaces them. The reverse direction likewise."""
+    dfs = FakeDfs()
+    old, _ = make(dfs=dfs)
+    n = 4096
+    k = key(6)
+    _store(old, [k], [FakeObj(n, b"o" * n)])
+    path = next(iter(dfs.files))
+    assert len(dfs.files[path]) == n, "bare payload when off"
+    dst = FakeObj(n)
+    assert _load(old, [k], [dst]).test(0) and bytes(dst.buf) == b"o" * n
+
+    new, _ = make(dfs=dfs, verify_checksum=True)
+    assert not _lookup(new, [k], n).test(0)
+    assert not _load(new, [k], [FakeObj(n)]).test(0)
+    assert _store(new, [k], [FakeObj(n, b"o" * n)]).bytes_transferred() == n
+    assert len(dfs.files[path]) == n + 16
+    assert _lookup(new, [k], n).test(0) and _load(new, [k], [FakeObj(n)]).test(0)
+    assert new.get_usage().total_bytes_used == n, "a replacement is this server's to count"
+
+    # The same with the size check off: lookup takes the bare object for a
+    # hit, load finds no trailer, and the store that replaces it is counted.
+    loose, _ = make(dfs=dfs, verify_checksum=True, verify_size=False)
+    k2 = key(14)
+    _store(old, [k2], [FakeObj(n, b"p" * n)])
+    assert _lookup(loose, [k2], n).test(0)
+    assert not _load(loose, [k2], [FakeObj(n)]).test(0)
+    assert _store(loose, [k2], [FakeObj(n, b"p" * n)]).bytes_transferred() == n
+    assert loose.get_usage().total_bytes_used == n
+    loose.delete([k2])
+    assert loose.get_usage().total_bytes_used == 0
+    loose.close()
+
+    assert not _lookup(old, [k], n).test(0), "the other layout is a miss here too"
+    assert _store(old, [k], [FakeObj(n, b"o" * n)]).bytes_transferred() == n
+    assert len(dfs.files[path]) == n, "replaced, not left longer"
+    old.close()
+    new.close()
+
+
+def test_delete_renames_into_the_trash_and_reaps_after_the_grace_period():
+    """A read under way holds the object, not the name: delete() may take the
+    name at once but must leave the object alone until no read can hold it."""
+    ad, dfs = make(delete_grace_s=0.4)
+    n = 4096
+    ks = [key(8), key(9)]
+    _store(ad, ks, [FakeObj(n, b"a" * n), FakeObj(n, b"b" * n)])
+    assert ad.get_usage().total_bytes_used == 2 * n
+    ad.delete(ks)
+    live = [p for p in dfs.files if "/.trash/" not in p]
+    trash = [p for p in dfs.files if p.startswith("/mp/.trash/")]
+    assert live == [] and len(trash) == 2, "gone from the namespace, bytes still there"
+    assert sorted(bytes(dfs.files[p][:1]) for p in trash) == [b"a", b"b"]
+    assert ad.get_usage().total_bytes_used == 0
+    assert not _lookup(ad, ks, n).test(0) and not _load(ad, [ks[0]], [FakeObj(n)]).test(0)
+    st = ad.report_status()
+    assert st["trashed"] == 2 and st["deleted"] == 2 and st["delete_grace_s"] == 0.4
+
+    ad.delete(ks)                                   # already gone: nothing to do
+    assert ad.report_status()["trashed"] == 2
+
+    # The same key stored again is a new object; the old one is still trash.
+    _store(ad, [ks[0]], [FakeObj(n, b"c" * n)])
+    assert _load(ad, [ks[0]], [FakeObj(n)]).test(0)
+
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and any("/.trash/" in p for p in dfs.files):
+        time.sleep(0.05)
+    assert not any("/.trash/" in p for p in dfs.files), "reaped after the grace period"
+    assert len(dfs.files) == 1 and ad.report_status()["reaped"] == 2
+    ad.close()
+
+
+def test_trash_left_by_another_server_is_reaped_only_when_due():
+    dfs = FakeDfs()
+    dfs.files["/mp/.trash/%x.deadbeef.1" % int((time.time() - 3600) * 1000)] = bytearray(b"old")
+    dfs.files["/mp/.trash/%x.deadbeef.2" % int((time.time() + 600) * 1000)] = bytearray(b"fresh")
+    dfs.files["/mp/.trash/not-a-trash-name"] = bytearray(b"?")
+    ad, _ = make(dfs=dfs, delete_grace_s=30)
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and len(dfs.files) == 3:
+        time.sleep(0.05)
+    assert sorted(bytes(v) for v in dfs.files.values()) == [b"?", b"fresh"]
+    ad.close()
+    assert len(dfs.files) == 2, "close() leaves what is not due"
+
+
+def test_a_replaced_object_goes_through_the_trash_too():
+    ad, dfs = make(delete_grace_s=30)
+    n = 2048
+    k = key(10)
+    _store(ad, [k], [FakeObj(n, b"x" * n)])
+    path = next(p for p in dfs.files if "/.trash/" not in p)
+    del dfs.files[path][n // 2:]                    # torn
+    _store(ad, [k], [FakeObj(n, b"x" * n)])
+    assert len(dfs.files[path]) == n
+    assert [len(v) for p, v in dfs.files.items() if "/.trash/" in p] == [n // 2]
+    ad.close()
+
+
+def test_defaults():
+    cfg = DaosL2AdapterConfig.from_dict({"type": "daos", "pool": "p", "container": "c"})
+    assert cfg.delete_grace_s == 10.0 and cfg.verify_checksum is False
+    for bad in ({"delete_grace_s": -1}, {"delete_grace_s": True}, {"delete_grace_s": "1"}):
+        try:
+            DaosL2AdapterConfig.from_dict(
+                dict({"type": "daos", "pool": "p", "container": "c"}, **bad))
+        except ValueError:
+            continue
+        raise AssertionError("accepted %r" % bad)
+
+
+def test_checksum_is_not_applied_with_rank_guard():
+    cfg = DaosL2AdapterConfig.from_dict(
+        {"type": "daos", "pool": "p", "container": "c", "rank_guard": True,
+         "verify_checksum": True})
+    ad = DaosL2Adapter(cfg, dfs_factory=FakeDfs)
+    assert ad.report_status()["verify_checksum"] is False
+    assert ad.report_status()["delete_grace_s"] == 0.0
+    n = 1024
+    _store(ad, [key(7)], [FakeObj(n, b"g" * n)])
+    assert [len(b) for b in ad._dfs.files.values()] == [n]
+    ad.close()
+    try:
+        DaosL2AdapterConfig.from_dict(
+            {"type": "daos", "pool": "p", "container": "c", "verify_checksum": 1})
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("verify_checksum must be a boolean")
 
 
 def test_lookup_with_group_layout_dict():
