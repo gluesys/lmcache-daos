@@ -1110,6 +1110,116 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         )
         st.close()
 
+    def test_waiting_write_aborts_instead_of_publishing_to_new_namespace(self):
+        read_started = threading.Event()
+        release_read = threading.Event()
+        write_waiting = threading.Event()
+        moved_ops: List[Tuple[str, str]] = []
+        rec_lock = threading.Lock()
+        block_path_holder: List[str] = []
+
+        class SwitchGuardDfs(FakeDfs):
+            def read_obj_into(self, h: int, offset: int, length: int, cbuf) -> int:
+                path, _ = self._handles[h]
+                if block_path_holder and path == block_path_holder[0]:
+                    read_started.set()
+                    if not release_read.wait(timeout=5.0):
+                        raise TimeoutError("release_read not set")
+                return super().read_obj_into(h, offset, length, cbuf)
+
+            def move(self, parent: int, name: str, new_parent: int, new_name: str) -> None:
+                with rec_lock:
+                    src = f"{self._dir_objs[parent]}/{name}"
+                    dst = f"{self._dir_objs[new_parent]}/{new_name}"
+                    moved_ops.append((src, dst))
+                super().move(parent, name, new_parent, new_name)
+
+        dfs = SwitchGuardDfs()
+        pool_a = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct", segs_per_page=1)
+        pool_b = FakeHostPool(num_pages=4, page_size=4, layout="page_first", segs_per_page=2)
+        page_bytes = pool_a.data[0].numel() * pool_a.data[0].element_size()
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 4,
+                "max_capacity_bytes": page_bytes * 4,
+                "delete_grace_s": 10.0,
+                "scan_on_start": False,
+            }
+        )
+        st = DaosHiCacheStorage(cfg, dfs=dfs)
+        st._evict_loop = lambda: None
+
+        orig_cond_wait = st._key_cond.wait
+
+        def _observed_wait(*args, **kwargs):
+            if threading.current_thread().name == "waiting-writer":
+                write_waiting.set()
+            return orig_cond_wait(*args, **kwargs)
+
+        st._key_cond.wait = _observed_wait  # type: ignore[assignment]
+        st.register_mem_pool_host(pool_a)
+        old_ns_dir = st._ns_dir
+        old_gen = st._ns_gen
+        block_path_holder.append(f"{old_ns_dir}/c0")
+
+        torch.manual_seed(909)
+        pool_a.data[0].copy_(torch.randn_like(pool_a.data[0]))
+        self.assertEqual(st.batch_set_v1(["c0"], torch.arange(0, 4, dtype=torch.int64)), [True])
+
+        # Hold read + clear() reservation on old namespace's c0.
+        t_read = threading.Thread(
+            target=lambda: st.batch_get_v1(["c0"], torch.arange(4, 8, dtype=torch.int64))
+        )
+        t_read.start()
+        self.assertTrue(read_started.wait(timeout=5.0))
+
+        t_clear = threading.Thread(target=st.clear)
+        t_clear.start()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with st._lock:
+                if (old_gen, "c0") in st._evicting:
+                    break
+            time.sleep(0.005)
+        self.assertIn((old_gen, "c0"), st._evicting)
+
+        # Start a write for c0 from pool_a; it must wait on old_gen's clear reservation.
+        write_res: List[List[bool]] = []
+        t_write = threading.Thread(
+            target=lambda: write_res.append(
+                st.batch_set_v1(["c0"], torch.arange(0, 4, dtype=torch.int64))
+            ),
+            name="waiting-writer",
+        )
+        t_write.start()
+        self.assertTrue(write_waiting.wait(timeout=5.0))
+
+        # Switch to a new KV pool (new namespace) while the old write is waiting.
+        st.register_mem_pool_host(pool_b)
+        new_ns_dir = st._ns_dir
+        self.assertNotEqual(new_ns_dir, old_ns_dir)
+        new_c0_path = f"{new_ns_dir}/c0"
+
+        release_read.set()
+        t_write.join(timeout=5.0)
+        t_read.join(timeout=5.0)
+        t_clear.join(timeout=5.0)
+        self.assertFalse(t_write.is_alive())
+        self.assertFalse(t_read.is_alive())
+        self.assertFalse(t_clear.is_alive())
+
+        # The stale waiting write must abort with [False] and never publish into new_ns_dir.
+        self.assertEqual(write_res, [[False]])
+        self.assertEqual(
+            [op for op in moved_ops if op[1] == new_c0_path],
+            [],
+        )
+        self.assertEqual(st.batch_exists(["c0"]), 0)
+        st.close()
+
     def test_immediate_delete_blocks_concurrent_read_open_and_returns_miss(self):
         remove_entered = threading.Event()
         release_remove = threading.Event()

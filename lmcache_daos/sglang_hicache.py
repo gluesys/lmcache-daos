@@ -723,11 +723,15 @@ class DaosHiCacheStorage(HiCacheStorage):
         """Wait for the start-up namespace scan (if enabled) to complete."""
         return self._scan_done_event.wait(timeout=timeout)
 
-    def _enter_read_inflight(self, name: str) -> Optional[Tuple[int, str]]:
+    def _enter_read_inflight(
+        self, name: str, expected_ns_gen: Optional[int] = None
+    ) -> Optional[Tuple[int, str]]:
         with self._lock:
             if self._closed:
                 return None
-            ns_gen = self._ns_gen
+            ns_gen = self._ns_gen if expected_ns_gen is None else expected_ns_gen
+            if self._ns_gen != ns_gen:
+                return None
             ns_dir = self._ns_dir
             if self._cap_index is not None:
                 key = (ns_gen, name)
@@ -736,21 +740,29 @@ class DaosHiCacheStorage(HiCacheStorage):
                 self._inflight[key] = self._inflight.get(key, 0) + 1
             return ns_gen, ns_dir
 
-    def _enter_write_inflight(self, name: str) -> Optional[Tuple[int, str]]:
+    def _enter_write_inflight(
+        self, name: str, expected_ns_gen: Optional[int] = None
+    ) -> Optional[Tuple[int, str]]:
         with self._lock:
+            if self._closed:
+                return None
+            ns_gen = self._ns_gen if expected_ns_gen is None else expected_ns_gen
+            if self._ns_gen != ns_gen:
+                return None
+            ns_dir = self._ns_dir
             if self._cap_index is None:
-                if self._closed:
-                    return None
-                return self._ns_gen, self._ns_dir
-            while not self._closed:
-                ns_gen = self._ns_gen
-                ns_dir = self._ns_dir
-                key = (ns_gen, name)
-                if key not in self._evicting:
-                    self._inflight[key] = self._inflight.get(key, 0) + 1
-                    return ns_gen, ns_dir
+                return ns_gen, ns_dir
+            key = (ns_gen, name)
+            while (
+                key in self._evicting
+                and not self._closed
+                and self._ns_gen == ns_gen
+            ):
                 self._key_cond.wait()
-            return None
+            if self._closed or self._ns_gen != ns_gen:
+                return None
+            self._inflight[key] = self._inflight.get(key, 0) + 1
+            return ns_gen, ns_dir
 
     def _exit_inflight(self, ns_gen: int, name: str) -> None:
         wake = False
@@ -1080,12 +1092,17 @@ class DaosHiCacheStorage(HiCacheStorage):
         return True
 
     def _read_segments(
-        self, key: str, pool_name: str, segments: Sequence[Tuple[int, int]]
+        self,
+        key: str,
+        pool_name: str,
+        segments: Sequence[Tuple[int, int]],
+        *,
+        expected_ns_gen: Optional[int] = None,
     ) -> Tuple[bool, int]:
         """Read DAOS object straight into (ptr, nbytes) memory segments."""
         name = self._entry_name(key, pool_name)
         total_expected = sum(n for _, n in segments)
-        ns_info = self._enter_read_inflight(name)
+        ns_info = self._enter_read_inflight(name, expected_ns_gen=expected_ns_gen)
         if ns_info is None:
             return False, 0
         ns_gen, ns_dir = ns_info
@@ -1130,7 +1147,12 @@ class DaosHiCacheStorage(HiCacheStorage):
             logger.warning("daos cleanup remove failed %s: %s", path, cleanup_err)
 
     def _write_segments(
-        self, key: str, pool_name: str, segments: Sequence[Tuple[int, int]]
+        self,
+        key: str,
+        pool_name: str,
+        segments: Sequence[Tuple[int, int]],
+        *,
+        expected_ns_gen: Optional[int] = None,
     ) -> Tuple[bool, int]:
         """Atomically write (ptr, nbytes) memory segments to a DAOS object.
 
@@ -1149,7 +1171,7 @@ class DaosHiCacheStorage(HiCacheStorage):
         h = None
         created = False
         published = False
-        ns_info = self._enter_write_inflight(name)
+        ns_info = self._enter_write_inflight(name, expected_ns_gen=expected_ns_gen)
         if ns_info is None:
             return False, 0
         ns_gen, ns_dir = ns_info
@@ -1284,6 +1306,8 @@ class DaosHiCacheStorage(HiCacheStorage):
             return [False] * len(keys)
 
         t0 = time.monotonic()
+        with self._lock:
+            ns_gen = self._ns_gen
         direct = self._pool_direct_io.get(pool_name, False)
         if direct:
             page_segs = self._pool_page_segments(host_pool, host_indices, len(keys))
@@ -1291,12 +1315,16 @@ class DaosHiCacheStorage(HiCacheStorage):
                 return [False] * len(keys)
             if read:
                 outcomes = self._parallel_map(
-                    lambda item: self._read_segments(item[0], pool_name, item[1]),
+                    lambda item: self._read_segments(
+                        item[0], pool_name, item[1], expected_ns_gen=ns_gen
+                    ),
                     list(zip(keys, page_segs)),
                 )
             else:
                 outcomes = self._parallel_map(
-                    lambda item: self._write_segments(item[0], pool_name, item[1]),
+                    lambda item: self._write_segments(
+                        item[0], pool_name, item[1], expected_ns_gen=ns_gen
+                    ),
                     list(zip(keys, page_segs)),
                 )
         else:
@@ -1311,7 +1339,10 @@ class DaosHiCacheStorage(HiCacheStorage):
                     cbuf, nbytes = _tensor_as_cbuf(target, writable=True)
                     del cbuf
                     ok, got = self._read_segments(
-                        k, pool_name, [(target.data_ptr(), nbytes)]
+                        k,
+                        pool_name,
+                        [(target.data_ptr(), nbytes)],
+                        expected_ns_gen=ns_gen,
                     )
                     if not ok:
                         return False, 0
@@ -1328,7 +1359,10 @@ class DaosHiCacheStorage(HiCacheStorage):
                         page = page.contiguous()
                     nbytes = page.numel() * page.element_size()
                     return self._write_segments(
-                        k, pool_name, [(page.data_ptr(), nbytes)]
+                        k,
+                        pool_name,
+                        [(page.data_ptr(), nbytes)],
+                        expected_ns_gen=ns_gen,
                     )
 
                 outcomes = self._parallel_map(_staged_write, list(zip(keys, offsets)))
