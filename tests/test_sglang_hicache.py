@@ -7,22 +7,44 @@ from __future__ import annotations
 import concurrent.futures
 import ctypes
 import errno
+import importlib.util
 import os
+import sys
 import threading
 import unittest
 from typing import Dict, List, Optional, Tuple
 
-import torch
-from sglang.srt.mem_cache.hicache_storage import (
+_TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
+_REPO_ROOT = os.path.dirname(_TESTS_DIR)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+
+def _load_sglang_stubs():
+    # Load sibling _sglang_stubs.py by path so an unrelated site-packages
+    # ``tests`` package cannot shadow our namespace ``tests/`` directory.
+    stub_path = os.path.join(_TESTS_DIR, "_sglang_stubs.py")
+    spec = importlib.util.spec_from_file_location("_sglang_hicache_stubs", stub_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+STUBBED_DEPS = _load_sglang_stubs().install_if_missing()
+
+import torch  # noqa: E402
+from sglang.srt.mem_cache.hicache_storage import (  # noqa: E402
     HiCacheStorageConfig,
     PoolHitPolicy,
     PoolName,
     PoolTransfer,
 )
-from sglang.srt.mem_cache.storage import StorageBackendFactory
+from sglang.srt.mem_cache.storage import StorageBackendFactory  # noqa: E402
 
-from lmcache_daos.dfs_binding import DaosError
-from lmcache_daos.sglang_hicache import DaosHiCacheStorage
+from lmcache_daos.dfs_binding import DaosError  # noqa: E402
+from lmcache_daos.sglang_hicache import DaosHiCacheStorage  # noqa: E402
 
 
 class FakeDfs:
@@ -578,6 +600,38 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         # Direct overwrite/removal of shared final_path must never occur.
         self.assertEqual(dfs_no_atomic._files[final_path], sentinel)
         self.assertEqual(st.report_stats()["errors"], 1)
+        st.close()
+
+    def test_generic_single_and_batch_get_set_exists(self):
+        dfs = FakeDfs()
+        pool = FakeHostPool(num_pages=2, page_size=4, layout="page_first_direct")
+        st = DaosHiCacheStorage(_make_cfg(), dfs=dfs)
+        st.register_mem_pool_host(pool)
+
+        torch.manual_seed(2026)
+        v0 = torch.randn_like(pool.data[0].reshape(-1))
+        v1 = torch.randn_like(pool.data[1].reshape(-1))
+        self.assertFalse(st.exists("g0"))
+        self.assertTrue(st.set("g0", v0))
+        self.assertTrue(st.exists("g0"))
+
+        dst0 = torch.zeros(v0.shape, dtype=torch.float16)
+        got0 = st.get("g0", dst0)
+        self.assertIs(got0, dst0)
+        self.assertTrue(torch.equal(dst0, v0))
+        self.assertIsNone(st.get("g_missing", torch.zeros(v0.shape, dtype=torch.float16)))
+
+        self.assertTrue(st.batch_set(["g0", "g1"], [v0, v1]))
+        dsts = [
+            torch.zeros(v0.shape, dtype=torch.float16),
+            torch.zeros(v1.shape, dtype=torch.float16),
+        ]
+        got_batch = st.batch_get(["g0", "g1"], dsts)
+        self.assertEqual(len(got_batch), 2)
+        self.assertIs(got_batch[0], dsts[0])
+        self.assertIs(got_batch[1], dsts[1])
+        self.assertTrue(torch.equal(dsts[0], v0))
+        self.assertTrue(torch.equal(dsts[1], v1))
         st.close()
 
     def test_dynamic_factory_class_load(self):
