@@ -480,6 +480,41 @@ def test_replacing_an_object_this_server_counted_does_not_count_it_twice():
     assert not _lookup(ad4, [a_key], n).test(0) and _lookup(ad4, [b_key], n).test(0)
     ad4.close()
 
+    # ...and a store of A accepted after that delete comes after it, however
+    # late the delete gets going: it writes A anew, and A stays.
+    ad5, dfs5 = make(delete_grace_s=30)
+    _store(ad5, [a_key], [FakeObj(n, b"a" * n)])
+    in_b5, go5, go_del = threading.Event(), threading.Event(), threading.Event()
+    real_w5, real_del = dfs5.write_obj_from, ad5._delete_claimed
+
+    def write5(h, offset, length, src):
+        if not in_b5.is_set():
+            in_b5.set()
+            go5.wait(5)
+        return real_w5(h, offset, length, src)
+
+    def slow_delete(todo):
+        go_del.wait(5)                                 # the delete worker starts late
+        return real_del(todo)
+    dfs5.write_obj_from = write5
+    batch = ad5.submit_store_task([a_key, b_key], [FakeObj(n, b"a" * n), FakeObj(n, b"b" * n)])
+    assert in_b5.wait(5)
+    ad5._delete_claimed = slow_delete
+    ad5.delete([a_key])
+    again = ad5.submit_store_task([a_key], [FakeObj(n, b"A" * n)])
+    go5.set()
+    assert batch in _wait_stores(ad5, [batch])
+    time.sleep(0.3)
+    assert again not in ad5.pop_completed_store_tasks(), "not ahead of the delete"
+    go_del.set()
+    done = _wait_stores(ad5, [again])
+    assert done[again].is_successful() and done[again].bytes_transferred() == n
+    assert _lookup(ad5, [a_key], n).test(0) and _lookup(ad5, [b_key], n).test(0)
+    dst = FakeObj(n)
+    assert _load(ad5, [a_key], [dst]).test(0) and bytes(dst.buf) == b"A" * n
+    assert ad5.get_usage().total_bytes_used == 2 * n
+    ad5.close()
+
     # Deleted by another server meanwhile: evicting it here gives the usage back.
     _store(ad, [k], [FakeObj(n, b"u" * n)])
     del dfs.files[next(p for p in dfs.files if "/.trash/" not in p)]

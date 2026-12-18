@@ -843,21 +843,34 @@ class DaosL2Adapter(L2AdapterInterface):
         return True
 
     def _release_after_store(self, keys) -> None:
+        """Give up the keys and start what was put off behind them.
+
+        A key with a delete waiting is not given up but handed to that
+        delete, with the stores queued behind it left in place: they are
+        submitted when the delete has moved the object and settled the
+        usage, not alongside it. Stores that queued up ahead of the delete
+        wait for it as well -- the one order that needs no second hand-over.
+        """
+        again, handed = [], []
         with self._lock:
-            again = []
             for key in keys:
-                again.extend(self._storing.pop(key, ()))
-        late = [t[1] for t in again if t[0] is _DELETE]
-        if late:
-            # Deletes that found their key being stored. Before the stores
-            # that queued up behind them, as they came.
+                queue = self._storing.get(key)
+                if queue is None:
+                    continue
+                if any(t[0] is _DELETE for t in queue):
+                    self._storing[key] = [t for t in queue if t[0] is not _DELETE]
+                    handed.append(key)
+                else:
+                    del self._storing[key]
+                    again.extend(queue)
+        if handed:
             try:
-                self._tasks.submit(self.delete, late)
+                self._tasks.submit(self._delete_handed_over, handed)
             except RuntimeError:             # shut down under us: eviction is lost
-                pass
+                with self._lock:
+                    for key in handed:
+                        again.extend(self._storing.pop(key, ()))
         for task in again:
-            if task[0] is _DELETE:
-                continue
             try:
                 self._tasks.submit(self._execute_store, *task)
             except RuntimeError:             # shut down under us: fail the task
@@ -865,6 +878,15 @@ class DaosL2Adapter(L2AdapterInterface):
                     self._completed_store[task[2]] = L2StoreResult(False, 0)
                 self._finish()
                 self._store_efd.notify()
+
+    def _delete_handed_over(self, keys) -> None:
+        """A delete that met a store of its key, now holding the key itself."""
+        try:
+            with self._lock:
+                todo = [k for k in keys if self._locks.get(k, 0) == 0]
+            self._delete_claimed(todo)
+        finally:
+            self._release_after_store(keys)
 
     def _execute_store(self, keys, objects, tid: L2TaskId) -> None:
         if not self._claim_for_store(keys, objects, tid):
@@ -1122,8 +1144,8 @@ class DaosL2Adapter(L2AdapterInterface):
         # A key that a store task of this server holds -- which may only be
         # in the same batch as the one being written -- is not dropped: the
         # controller chose it for eviction and will not ask again soon. Its
-        # delete is left with the key and runs when the key is released,
-        # where the read lock is looked at afresh.
+        # delete is left with the key, takes it over when the store lets go
+        # (see _release_after_store), and looks at the read lock afresh.
         with self._lock:
             todo = []
             for k in dict.fromkeys(keys):
