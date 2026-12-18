@@ -78,7 +78,10 @@ import time
 import zlib
 from typing import Any, Callable, Dict, List, Optional
 
-from lmcache.logging import init_logger
+try:  # LMCache >= 0.5.9 moved logging under v1.common
+    from lmcache.v1.common.logging import init_logger
+except ImportError:  # 0.5.2 .. 0.5.8
+    from lmcache.logging import init_logger
 try:  # LMCache >= 0.5.5 moved Bitmap into its native module
     from lmcache.lmcache_native import Bitmap
 except ImportError:  # 0.5.2
