@@ -559,15 +559,23 @@ class Soak:
         if self.stop.is_set():
             return
         if fresh is not None:
+            # The wait may have been long. If the pool ran short meanwhile,
+            # writes are stopped, this one included; the trial is dropped.
+            if self.pool_brake:
+                self.count("race_skipped_pool_brake")
+                return
             if not self.do_put(fresh):
                 return
             key = fresh
             # A store that came up short would pass below for an ordinary
             # miss, and the delete would then remove the evidence.
+            name = self._guard("stat", key)
             try:
                 have = self.be.stat(*key)
             except Exception:
                 have = key[1]
+            finally:
+                self.inflight.pop(name, None)
             if have is not None and have != key[1]:
                 self.fail("truncated", key, on_disk=have, seen="before the race")
                 return

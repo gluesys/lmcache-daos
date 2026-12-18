@@ -392,6 +392,7 @@ class FakeBackend(Backend):
         self.fail_put = None           # exception to raise from put
         self.refuse_put = False        # put returns False, as the adapter does
         self.hang_probe = None         # threading.Event to block probe on
+        self.hang_stat = None          # threading.Event to block stat on
         self.hang_get = None           # threading.Event to block get on
         self.noop_next_get = 0         # claim a hit but transfer nothing
         self.busy_next_delete = 0      # refuse the next N deletes, as a lock would
@@ -452,6 +453,8 @@ class FakeBackend(Backend):
             return self.files.pop((kid, size), None) is not None
 
     def stat(self, kid, size):
+        if self.hang_stat is not None:
+            self.hang_stat.wait()
         with self.lock:
             d = self.files.get((kid, size))
             return None if d is None else len(d)

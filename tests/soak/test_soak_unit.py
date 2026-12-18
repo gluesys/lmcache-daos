@@ -354,6 +354,43 @@ def test_racing_read_waits_for_the_latency_brake_and_the_read_budget():
     assert be.gets == 1 and len(paid) == 1, (be.gets, paid)
 
 
+def test_stat_before_the_race_that_never_returns_is_hung():
+    class Peered(FakeBackend):
+        peer_deletes = 0
+
+        def delete_as_peer(self, kid, size):
+            Peered.peer_deletes += 1
+            return self.delete(kid, size)
+    be = Peered()
+    be.hang_stat = threading.Event()
+    try:
+        # only racing readers, and nothing else that would stat
+        out = run(be, cfg(race_frac=1.0, writers=0, readers=2, op_timeout_s=0.4,
+                          duration_s=1.5, target_bytes=1 << 30))
+        assert out["verdict"] == "FAILED" and out["checks"]["hung"]["value"] >= 1
+        assert be.gets == 0 and Peered.peer_deletes == 0
+    finally:
+        be.hang_stat.set()
+
+
+def test_racing_read_writes_nothing_once_the_pool_brake_is_on():
+    be = FakeBackend()
+    eng = Soak(be, cfg(), log=quiet)
+    eng.t0 = time.monotonic()
+    waiting, go = threading.Event(), threading.Event()
+    eng.rp.before = lambda n: (waiting.set(), go.wait(5))
+    t = threading.Thread(target=eng.race_read_delete, daemon=True)
+    t.start()
+    assert waiting.wait(5)
+    eng.space_fn = lambda: (0.80, 0.01)                # runs short during the wait
+    eng._check_space()
+    assert eng.pool_brake
+    go.set()
+    t.join(5)
+    assert be.puts == 0 and be.gets == 0
+    assert eng.total.get("race_skipped_pool_brake") == 1
+
+
 def test_racing_read_does_not_hide_a_store_that_came_up_short():
     class Peered(FakeBackend):
         peer_deletes = 0
