@@ -11,6 +11,7 @@ import importlib.util
 import os
 import sys
 import threading
+import time
 import unittest
 from typing import Dict, List, Optional, Tuple
 
@@ -660,6 +661,9 @@ class TestDaosHiCacheStorage(unittest.TestCase):
             }
         )
         st = DaosHiCacheStorage(cfg, dfs=dfs, clock=lambda: now[0])
+        # Drive eviction deterministically in this test so the 4 writes complete
+        # before the first S3-FIFO eviction pass runs.
+        st._evict_loop = lambda: None
         st.register_mem_pool_host(pool)
 
         torch.manual_seed(301)
@@ -674,20 +678,23 @@ class TestDaosHiCacheStorage(unittest.TestCase):
                 st.batch_set_v1([k], torch.arange(idx * 4, (idx + 1) * 4, dtype=torch.int64)),
                 [True],
             )
-        st.evict_now()
+        evicted = st.evict_now()
+        self.assertEqual(evicted, 3)
 
         stats = st.report_stats()
-        self.assertLessEqual(stats["tracked_bytes"], page_bytes * 3)
-        self.assertGreaterEqual(stats["evicted_objects"], 2)
-        self.assertGreaterEqual(stats["evict_trashed"], 2)
-        # Warm page k0 must survive S3-FIFO eviction of unread pages.
+        self.assertEqual(stats["tracked_bytes"], page_bytes)
+        self.assertEqual(stats["evicted_objects"], 3)
+        self.assertEqual(stats["evict_trashed"], 3)
+        # Warm page k0 survives; all 3 unread pages k1..k3 are evicted.
         self.assertEqual(st.batch_exists(["k0"]), 1)
         self.assertEqual(st.batch_exists(["k1"]), 0)
+        self.assertEqual(st.batch_exists(["k2"]), 0)
+        self.assertEqual(st.batch_exists(["k3"]), 0)
 
         # Evicted entries reside in .trash and are NOT reaped before grace expires.
         trash_prefix = f"{st._ns_dir}/.trash/"
         trashed_files = [p for p in dfs._files if p.startswith(trash_prefix)]
-        self.assertGreaterEqual(len(trashed_files), 2)
+        self.assertEqual(len(trashed_files), 3)
 
         # Plant a foreign trash entry from another replica to check clock-skew grace.
         foreign_due_ms = int((1000.0 + 10.0) * 1000)
@@ -699,15 +706,16 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         self.assertEqual(st.report_stats()["evict_reaped"], 0)
         self.assertIn(foreign_path, dfs._files)
 
-        # At 1010.5: own entries are due, foreign entry still within +2.0s clock skew.
+        # At 1010.5: own 3 entries are due, foreign entry still within +2.0s clock skew.
         now[0] = 1010.5
         st.reap_trash_now()
-        self.assertGreaterEqual(st.report_stats()["evict_reaped"], 2)
+        self.assertEqual(st.report_stats()["evict_reaped"], 3)
         self.assertIn(foreign_path, dfs._files)
 
         # At 1012.5: foreign entry is past due + clock skew and is reaped too.
         now[0] = 1012.5
         st.reap_trash_now()
+        self.assertEqual(st.report_stats()["evict_reaped"], 4)
         self.assertEqual([p for p in dfs._files if p.startswith(trash_prefix)], [])
         st.close()
 
@@ -894,8 +902,20 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         self.assertGreaterEqual(st2.report_stats()["errors"], 1)
         st2.close()
 
-    def test_clear_with_capacity_uses_trash_and_resets_accounting(self):
-        dfs = FakeDfs()
+    def test_clear_with_capacity_uses_trash_and_waits_for_inflight_read(self):
+        read_started = threading.Event()
+        release_read = threading.Event()
+
+        class BlockingReadDfs(FakeDfs):
+            def read_obj_into(self, h: int, offset: int, length: int, cbuf) -> int:
+                path, _ = self._handles[h]
+                if path.endswith("/c0"):
+                    read_started.set()
+                    if not release_read.wait(timeout=5.0):
+                        raise TimeoutError("release_read not set")
+                return super().read_obj_into(h, offset, length, cbuf)
+
+        dfs = BlockingReadDfs()
         pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct")
         page_bytes = pool.data[0].numel() * pool.data[0].element_size()
         cfg = _make_cfg(
@@ -911,15 +931,168 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         )
         st = DaosHiCacheStorage(cfg, dfs=dfs)
         st.register_mem_pool_host(pool)
-        self.assertEqual(st.batch_set_v1(["c0", "c1"], torch.arange(0, 8, dtype=torch.int64)), [True, True])
-        st.clear()
+        torch.manual_seed(606)
+        orig = torch.randn_like(pool.data[0])
+        pool.data[0].copy_(orig)
+        self.assertEqual(st.batch_set_v1(["c0"], torch.arange(0, 4, dtype=torch.int64)), [True])
+
+        read_res: List[List[bool]] = []
+
+        def _reader() -> None:
+            read_res.append(st.batch_get_v1(["c0"], torch.arange(4, 8, dtype=torch.int64)))
+
+        t_read = threading.Thread(target=_reader)
+        t_read.start()
+        self.assertTrue(read_started.wait(timeout=5.0))
+
+        t_clear = threading.Thread(target=st.clear)
+        t_clear.start()
+        # Wait until clear() has marked c0 as evicting while waiting on the in-flight read.
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with st._lock:
+                if "c0" in st._evicting:
+                    break
+            time.sleep(0.005)
+        self.assertIn("c0", st._evicting)
+        self.assertTrue(t_clear.is_alive())
+
+        release_read.set()
+        t_read.join(timeout=5.0)
+        t_clear.join(timeout=5.0)
+        self.assertFalse(t_read.is_alive())
+        self.assertFalse(t_clear.is_alive())
+
+        self.assertEqual(read_res, [[True]])
+        self.assertTrue(torch.equal(pool.data[1], orig))
         stats = st.report_stats()
         self.assertEqual(stats["tracked_objects"], 0)
         self.assertEqual(stats["tracked_bytes"], 0)
-        self.assertEqual(st.batch_exists(["c0", "c1"]), 0)
+        self.assertEqual(st.batch_exists(["c0"]), 0)
         trash_files = [p for p in dfs._files if p.startswith(f"{st._ns_dir}/.trash/")]
-        self.assertEqual(len(trash_files), 2)
+        self.assertEqual(len(trash_files), 1)
         st.close()
+
+    def test_immediate_delete_blocks_concurrent_read_open_and_returns_miss(self):
+        remove_entered = threading.Event()
+        release_remove = threading.Event()
+        opened_rdonly: List[str] = []
+        rec_lock = threading.Lock()
+
+        class BlockingRemoveDfs(FakeDfs):
+            def remove(self, path: str) -> bool:
+                if path.endswith("/imm_k0"):
+                    remove_entered.set()
+                    if not release_remove.wait(timeout=5.0):
+                        raise TimeoutError("release_remove not set")
+                return super().remove(path)
+
+            def open_rdonly(self, path: str) -> int:
+                with rec_lock:
+                    opened_rdonly.append(path)
+                return super().open_rdonly(path)
+
+        dfs = BlockingRemoveDfs()
+        pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct")
+        page_bytes = pool.data[0].numel() * pool.data[0].element_size()
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 4,
+                "max_capacity_bytes": page_bytes,
+                "eviction_policy": "lru",
+                "eviction_low_water": 0.5,
+                "delete_grace_s": 0.0,
+                "scan_on_start": False,
+            }
+        )
+        st = DaosHiCacheStorage(cfg, dfs=dfs)
+        st._evict_loop = lambda: None
+        st.register_mem_pool_host(pool)
+
+        pool.data[0].fill_(1.25)
+        pool.data[1].fill_(2.25)
+        self.assertEqual(st.batch_set_v1(["imm_k0"], torch.arange(0, 4, dtype=torch.int64)), [True])
+        self.assertEqual(st.batch_set_v1(["imm_k1"], torch.arange(4, 8, dtype=torch.int64)), [True])
+
+        t_evict = threading.Thread(target=st.evict_now)
+        t_evict.start()
+        self.assertTrue(remove_entered.wait(timeout=5.0))
+
+        # While immediate remove(imm_k0) is in progress, a read must NOT call open_rdonly
+        # and must return a miss.
+        read_res = st.batch_get_v1(["imm_k0"], torch.arange(8, 12, dtype=torch.int64))
+        self.assertEqual(read_res, [False])
+        self.assertEqual([p for p in opened_rdonly if p.endswith("/imm_k0")], [])
+
+        release_remove.set()
+        t_evict.join(timeout=5.0)
+        self.assertFalse(t_evict.is_alive())
+        self.assertEqual(st.batch_exists(["imm_k0"]), 0)
+        st.close()
+
+    def test_close_defers_handle_release_and_dfs_close_until_bg_move_returns(self):
+        move_entered = threading.Event()
+        release_move = threading.Event()
+
+        class BlockingTrashMoveDfs(FakeDfs):
+            def __init__(self) -> None:
+                super().__init__()
+                self.released_objs: List[int] = []
+
+            def move(self, parent: int, name: str, new_parent: int, new_name: str) -> None:
+                if self._dir_objs[new_parent].endswith("/.trash"):
+                    move_entered.set()
+                    if not release_move.wait(timeout=5.0):
+                        raise TimeoutError("release_move not set")
+                super().move(parent, name, new_parent, new_name)
+
+            def release(self, obj: int) -> None:
+                self.released_objs.append(obj)
+                super().release(obj)
+
+        dfs = BlockingTrashMoveDfs()
+        pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct")
+        page_bytes = pool.data[0].numel() * pool.data[0].element_size()
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 4,
+                "max_capacity_bytes": page_bytes,
+                "eviction_policy": "lru",
+                "eviction_low_water": 0.5,
+                "delete_grace_s": 10.0,
+                "scan_on_start": False,
+            }
+        )
+        st = DaosHiCacheStorage(cfg, dfs=dfs)
+        st._owns_dfs = True
+        st._close_join_timeout_s = 0.05
+        st.register_mem_pool_host(pool)
+
+        pool.data[0].fill_(3.0)
+        pool.data[1].fill_(4.0)
+        self.assertEqual(st.batch_set_v1(["cl_k0"], torch.arange(0, 4, dtype=torch.int64)), [True])
+        self.assertEqual(st.batch_set_v1(["cl_k1"], torch.arange(4, 8, dtype=torch.int64)), [True])
+        self.assertTrue(move_entered.wait(timeout=5.0))
+
+        # Calling close() while background .trash move is blocked must NOT release dir
+        # handles or close DFS prematurely.
+        st.close()
+        self.assertEqual(dfs.released_objs, [])
+        self.assertFalse(dfs.closed)
+
+        # Once the blocked move returns, the exiting worker finalizes handles and DFS.
+        release_move.set()
+        assert st._evict_thread is not None
+        st._evict_thread.join(timeout=5.0)
+        self.assertFalse(st._evict_thread.is_alive())
+        self.assertEqual(len(dfs.released_objs), 2)
+        self.assertTrue(dfs.closed)
 
     def test_capacity_config_validation_and_non_writer_disables_eviction(self):
         dfs = FakeDfs()
