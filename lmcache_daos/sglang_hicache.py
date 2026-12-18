@@ -295,8 +295,9 @@ class DaosHiCacheStorage(HiCacheStorage):
         else:
             self._scan_done_event.set()
         self._tracked_sizes: Dict[str, int] = {}
-        self._inflight: Dict[str, int] = {}
-        self._evicting: Set[str] = set()
+        self._inflight: Dict[Tuple[int, str], int] = {}
+        self._evicting: Set[Tuple[int, str]] = set()
+        self._ns_gen: int = 0
         self._scan_active = False
         self._scan_touched: Set[str] = set()
         self._active_bg_workers = 0
@@ -436,6 +437,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             self._dfs.mkdir_p(ns_dir)
             with self._lock:
                 self._ns_dir = ns_dir
+                self._ns_gen += 1
                 if switching and self._cap_index is not None:
                     idx_cls = (
                         CapacityIndex
@@ -448,6 +450,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                     )
                     self._tracked_sizes.clear()
                     self._scan_touched.clear()
+                self._key_cond.notify_all()
             if hasattr(self._dfs, "lookup") and hasattr(self._dfs, "move"):
                 try:
                     self._ns_dir_obj = self._dfs.lookup(ns_dir)
@@ -720,47 +723,60 @@ class DaosHiCacheStorage(HiCacheStorage):
         """Wait for the start-up namespace scan (if enabled) to complete."""
         return self._scan_done_event.wait(timeout=timeout)
 
-    def _enter_read_inflight(self, name: str) -> bool:
-        if self._cap_index is None:
-            return not self._closed
+    def _enter_read_inflight(self, name: str) -> Optional[Tuple[int, str]]:
         with self._lock:
-            if self._closed or name in self._evicting:
-                return False
-            self._inflight[name] = self._inflight.get(name, 0) + 1
-            return True
-
-    def _enter_write_inflight(self, name: str) -> bool:
-        if self._cap_index is None:
-            return not self._closed
-        with self._lock:
-            while name in self._evicting and not self._closed:
-                self._key_cond.wait()
             if self._closed:
-                return False
-            self._inflight[name] = self._inflight.get(name, 0) + 1
-            return True
+                return None
+            ns_gen = self._ns_gen
+            ns_dir = self._ns_dir
+            if self._cap_index is not None:
+                key = (ns_gen, name)
+                if key in self._evicting:
+                    return None
+                self._inflight[key] = self._inflight.get(key, 0) + 1
+            return ns_gen, ns_dir
 
-    def _exit_inflight(self, name: str) -> None:
-        cap = self._cap_index
-        if cap is None:
-            return
+    def _enter_write_inflight(self, name: str) -> Optional[Tuple[int, str]]:
+        with self._lock:
+            if self._cap_index is None:
+                if self._closed:
+                    return None
+                return self._ns_gen, self._ns_dir
+            while not self._closed:
+                ns_gen = self._ns_gen
+                ns_dir = self._ns_dir
+                key = (ns_gen, name)
+                if key not in self._evicting:
+                    self._inflight[key] = self._inflight.get(key, 0) + 1
+                    return ns_gen, ns_dir
+                self._key_cond.wait()
+            return None
+
+    def _exit_inflight(self, ns_gen: int, name: str) -> None:
         wake = False
         with self._lock:
-            cnt = self._inflight.get(name, 0)
+            key = (ns_gen, name)
+            cnt = self._inflight.get(key, 0)
             if cnt <= 1:
-                self._inflight.pop(name, None)
+                self._inflight.pop(key, None)
                 self._key_cond.notify_all()
-                wake = not self._closed and cap.total > cap.capacity
+                cap = self._cap_index
+                wake = (
+                    cap is not None
+                    and not self._closed
+                    and self._ns_gen == ns_gen
+                    and cap.total > cap.capacity
+                )
             else:
-                self._inflight[name] = cnt - 1
+                self._inflight[key] = cnt - 1
         if wake:
             self._evict_wake.set()
 
-    def _record_read_hit(self, name: str, nbytes: int) -> None:
-        cap = self._cap_index
-        if cap is None:
-            return
+    def _record_read_hit(self, ns_gen: int, name: str, nbytes: int) -> None:
         with self._lock:
+            cap = self._cap_index
+            if cap is None or self._ns_gen != ns_gen:
+                return
             if name in self._tracked_sizes:
                 cap.touch(name)
             elif nbytes > 0:
@@ -770,11 +786,15 @@ class DaosHiCacheStorage(HiCacheStorage):
                 if self._scan_active:
                     self._scan_touched.add(name)
 
-    def _record_write_live(self, name: str, nbytes: int, *, skipped: bool) -> None:
-        cap = self._cap_index
-        if cap is None or nbytes <= 0:
+    def _record_write_live(
+        self, ns_gen: int, name: str, nbytes: int, *, skipped: bool
+    ) -> None:
+        if nbytes <= 0:
             return
         with self._lock:
+            cap = self._cap_index
+            if cap is None or self._ns_gen != ns_gen:
+                return
             if skipped and self._tracked_sizes.get(name) == nbytes:
                 cap.touch(name)
             else:
@@ -819,16 +839,24 @@ class DaosHiCacheStorage(HiCacheStorage):
         return self._dfs.remove(f"{self._ns_dir}/{name}")
 
     def _evict_once(self) -> int:
-        cap = self._cap_index
-        if cap is None or not self._enter_dfs_user():
+        if self._cap_index is None or not self._enter_dfs_user():
             return 0
         evicted_total = 0
         try:
             with self._evict_lock:
+                with self._lock:
+                    cap = self._cap_index
+                    ns_gen = self._ns_gen
+                if cap is None:
+                    return 0
                 failed: Set[str] = set()
                 while not self._closed and cap.total > cap.capacity:
                     with self._lock:
-                        skip = set(self._inflight.keys()) | set(self._evicting) | failed
+                        skip = (
+                            {n for g, n in self._inflight if g == ns_gen}
+                            | {n for g, n in self._evicting if g == ns_gen}
+                            | failed
+                        )
                     victims = cap.victims(skip=skip)
                     if not victims:
                         break
@@ -836,11 +864,12 @@ class DaosHiCacheStorage(HiCacheStorage):
                     for name in victims:
                         if self._closed:
                             break
+                        key = (ns_gen, name)
                         with self._lock:
-                            if name in self._inflight or name in self._evicting:
+                            if key in self._inflight or key in self._evicting:
                                 failed.add(name)
                                 continue
-                            self._evicting.add(name)
+                            self._evicting.add(key)
                         discarded: Optional[bool] = None
                         err: Optional[Exception] = None
                         try:
@@ -871,7 +900,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                                         self._stats["evicted_bytes"] += sz
                                         evicted_total += 1
                                     progressed += 1
-                                self._evicting.discard(name)
+                                self._evicting.discard(key)
                                 self._key_cond.notify_all()
                     if progressed == 0:
                         break
@@ -1055,10 +1084,12 @@ class DaosHiCacheStorage(HiCacheStorage):
     ) -> Tuple[bool, int]:
         """Read DAOS object straight into (ptr, nbytes) memory segments."""
         name = self._entry_name(key, pool_name)
-        path = f"{self._ns_dir}/{name}"
         total_expected = sum(n for _, n in segments)
-        if not self._enter_read_inflight(name):
+        ns_info = self._enter_read_inflight(name)
+        if ns_info is None:
             return False, 0
+        ns_gen, ns_dir = ns_info
+        path = f"{ns_dir}/{name}"
         try:
             h = self._dfs.open_rdonly(path)
             try:
@@ -1076,7 +1107,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                     off += n
             finally:
                 self._dfs.close_obj(h)
-            self._record_read_hit(name, total_expected)
+            self._record_read_hit(ns_gen, name, total_expected)
             return True, total_expected
         except DaosError as e:
             if e.rc != errno.ENOENT:
@@ -1090,7 +1121,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                 self._stats["errors"] += 1
             return False, 0
         finally:
-            self._exit_inflight(name)
+            self._exit_inflight(ns_gen, name)
 
     def _cleanup_unpublished(self, path: str) -> None:
         try:
@@ -1113,22 +1144,24 @@ class DaosHiCacheStorage(HiCacheStorage):
         if not self._is_writer:
             return True, 0
         name = self._entry_name(key, pool_name)
-        final_path = f"{self._ns_dir}/{name}"
         total = sum(n for _, n in segments)
         write_path: Optional[str] = None
         h = None
         created = False
         published = False
-        if not self._enter_write_inflight(name):
+        ns_info = self._enter_write_inflight(name)
+        if ns_info is None:
             return False, 0
+        ns_gen, ns_dir = ns_info
+        final_path = f"{ns_dir}/{name}"
         try:
             have = self._dfs.stat_size(final_path)
             if have == total:
-                self._record_write_live(name, total, skipped=True)
+                self._record_write_live(ns_gen, name, total, skipped=True)
                 return True, 0
 
             dir_obj = self._get_ns_dir_obj() if hasattr(self._dfs, "move") else None
-            if dir_obj is None:
+            if dir_obj is None or self._ns_gen != ns_gen:
                 logger.warning(
                     "daos atomic publish unavailable for %s; refusing direct overwrite",
                     final_path,
@@ -1138,7 +1171,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                 return False, 0
 
             tmp_name = self._next_tmp_name(name)
-            write_path = f"{self._ns_dir}/{tmp_name}"
+            write_path = f"{ns_dir}/{tmp_name}"
 
             h = self._open_create_with_retry(write_path)
             created = True
@@ -1162,16 +1195,18 @@ class DaosHiCacheStorage(HiCacheStorage):
             handle, h = h, None
             self._dfs.close_obj(handle)
 
+            if self._ns_gen != ns_gen:
+                return False, 0
             try:
                 self._dfs.move(dir_obj, tmp_name, dir_obj, name)
             except DaosError as e:
                 # Another writer may have published the identical page concurrently.
                 if e.rc == errno.EEXIST and self._dfs.stat_size(final_path) == total:
-                    self._record_write_live(name, total, skipped=True)
+                    self._record_write_live(ns_gen, name, total, skipped=True)
                     return True, 0
                 raise
             published = True
-            self._record_write_live(name, total, skipped=False)
+            self._record_write_live(ns_gen, name, total, skipped=False)
             return True, total
         except (DaosError, OSError, ValueError) as e:
             logger.warning("daos write failed %s: %s", final_path, e)
@@ -1188,7 +1223,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                     )
             if created and not published and write_path is not None:
                 self._cleanup_unpublished(write_path)
-            self._exit_inflight(name)
+            self._exit_inflight(ns_gen, name)
 
     def _parallel_map(self, fn: Callable, items: Sequence[Any]) -> list:
         if len(items) <= 1 or self._workers <= 1:
@@ -1527,120 +1562,180 @@ class DaosHiCacheStorage(HiCacheStorage):
         )
         return all(res)
 
-    def _clear_reserved_entry(self, name: str, cap: Any) -> bool:
-        """Discard a key already reserved in ``self._evicting`` and release it."""
+    def _clear_reserved_entry(self, ns_gen: int, name: str, cap: Any) -> bool:
+        """Discard a key already reserved in ``self._evicting`` and release it.
+
+        Serializes the discard step with namespace switching via ``_evict_lock``
+        so a stale ``clear()`` can never delete an entry from a newly switched
+        namespace or mutate its accounting.
+        """
+        key = (ns_gen, name)
         discarded: Optional[bool] = None
         err: Optional[Exception] = None
-        try:
-            discarded = self._discard_entry(name)
-        except (DaosError, OSError) as e:
-            err = e
-        finally:
+        with self._evict_lock:
             with self._lock:
-                if err is not None:
-                    logger.warning(
-                        "DaosHiCacheStorage clear(%s/%s) failed: %s",
-                        self._ns_dir,
-                        name,
-                        err,
-                    )
-                    self._stats["errors"] += 1
-                elif discarded is None:
-                    self._stats["errors"] += 1
-                else:
-                    self._tracked_sizes.pop(name, None)
-                    cap.discard(name)
-                    if self._scan_active:
-                        self._scan_touched.add(name)
-                self._evicting.discard(name)
-                self._key_cond.notify_all()
+                if (
+                    self._closed
+                    or self._ns_gen != ns_gen
+                    or self._cap_index is not cap
+                ):
+                    self._evicting.discard(key)
+                    self._key_cond.notify_all()
+                    return False
+            try:
+                discarded = self._discard_entry(name)
+            except (DaosError, OSError) as e:
+                err = e
+            finally:
+                with self._lock:
+                    if err is not None:
+                        logger.warning(
+                            "DaosHiCacheStorage clear(%s/%s) failed: %s",
+                            self._ns_dir,
+                            name,
+                            err,
+                        )
+                        self._stats["errors"] += 1
+                    elif discarded is None:
+                        self._stats["errors"] += 1
+                    elif self._ns_gen == ns_gen and self._cap_index is cap:
+                        self._tracked_sizes.pop(name, None)
+                        cap.discard(name)
+                        if self._scan_active:
+                            self._scan_touched.add(name)
+                    self._evicting.discard(key)
+                    self._key_cond.notify_all()
         return bool(discarded)
 
     def clear(self) -> None:
         if not self._ns_ready or not self._enter_dfs_user():
             return
         removed = 0
-        cap = self._cap_index
+        with self._lock:
+            ns_gen = self._ns_gen
+            ns_dir = self._ns_dir
+            cap = self._cap_index
         deferred_reserved: List[str] = []
         deferred_unreserved: List[str] = []
         try:
-            names = list(self._dfs.iterdir(self._ns_dir))
+            names = list(self._dfs.iterdir(ns_dir))
             if cap is None:
                 for name in names:
                     if name.startswith("."):
                         continue
-                    if self._dfs.remove(f"{self._ns_dir}/{name}"):
-                        removed += 1
+                    with self._evict_lock:
+                        if self._closed or self._ns_gen != ns_gen:
+                            break
+                        if self._dfs.remove(f"{ns_dir}/{name}"):
+                            removed += 1
             else:
-                # Pass 1: immediately clear idle keys without holding _evict_lock,
-                # while reserving busy keys in _evicting so new I/O cannot enter them
-                # and background eviction can still proceed on other keys.
+                # Pass 1: immediately clear idle keys without holding _evict_lock
+                # across I/O waits, while reserving busy keys in _evicting so new
+                # I/O cannot enter them and eviction can still run on other keys.
                 for name in names:
                     if name.startswith("."):
                         continue
+                    key = (ns_gen, name)
                     action = "clear"
                     with self._lock:
-                        if self._closed:
+                        if (
+                            self._closed
+                            or self._ns_gen != ns_gen
+                            or self._cap_index is not cap
+                        ):
                             break
-                        if name in self._evicting:
+                        if key in self._evicting:
                             action = "defer_unreserved"
-                        elif self._inflight.get(name, 0) > 0:
-                            self._evicting.add(name)
+                        elif self._inflight.get(key, 0) > 0:
+                            self._evicting.add(key)
                             action = "defer_reserved"
                         else:
-                            self._evicting.add(name)
+                            self._evicting.add(key)
                     if action == "defer_reserved":
                         deferred_reserved.append(name)
                     elif action == "defer_unreserved":
                         deferred_unreserved.append(name)
                     else:
-                        if self._clear_reserved_entry(name, cap):
+                        if self._clear_reserved_entry(ns_gen, name, cap):
                             removed += 1
 
                 # Pass 2a: drain already-reserved keys once their active I/O completes.
                 while deferred_reserved:
                     name = deferred_reserved.pop(0)
+                    key = (ns_gen, name)
+                    stale = False
                     with self._lock:
-                        while self._inflight.get(name, 0) > 0 and not self._closed:
+                        while (
+                            self._inflight.get(key, 0) > 0
+                            and not self._closed
+                            and self._ns_gen == ns_gen
+                        ):
                             self._key_cond.wait()
-                        if self._closed:
-                            self._evicting.discard(name)
+                        if (
+                            self._closed
+                            or self._ns_gen != ns_gen
+                            or self._cap_index is not cap
+                        ):
+                            self._evicting.discard(key)
                             self._key_cond.notify_all()
-                            break
-                    if self._clear_reserved_entry(name, cap):
+                            stale = True
+                    if stale:
+                        break
+                    if self._clear_reserved_entry(ns_gen, name, cap):
                         removed += 1
 
                 # Pass 2b: wait for keys that were already being evicted during pass 1.
                 for name in deferred_unreserved:
+                    key = (ns_gen, name)
+                    stale = False
                     with self._lock:
-                        while name in self._evicting and not self._closed:
+                        while (
+                            key in self._evicting
+                            and not self._closed
+                            and self._ns_gen == ns_gen
+                        ):
                             self._key_cond.wait()
-                        if self._closed:
-                            break
-                        self._evicting.add(name)
-                        while self._inflight.get(name, 0) > 0 and not self._closed:
-                            self._key_cond.wait()
-                        if self._closed:
-                            self._evicting.discard(name)
-                            self._key_cond.notify_all()
-                            break
-                    if self._clear_reserved_entry(name, cap):
+                        if (
+                            self._closed
+                            or self._ns_gen != ns_gen
+                            or self._cap_index is not cap
+                        ):
+                            stale = True
+                        else:
+                            self._evicting.add(key)
+                            while (
+                                self._inflight.get(key, 0) > 0
+                                and not self._closed
+                                and self._ns_gen == ns_gen
+                            ):
+                                self._key_cond.wait()
+                            if (
+                                self._closed
+                                or self._ns_gen != ns_gen
+                                or self._cap_index is not cap
+                            ):
+                                self._evicting.discard(key)
+                                self._key_cond.notify_all()
+                                stale = True
+                    if stale:
+                        break
+                    if self._clear_reserved_entry(ns_gen, name, cap):
                         removed += 1
 
             logger.info(
                 "DaosHiCacheStorage cleared %d objects in %s",
                 removed,
-                self._ns_dir,
+                ns_dir,
             )
         except Exception as e:
             logger.warning(
-                "DaosHiCacheStorage clear(%s) failed: %s", self._ns_dir, e
+                "DaosHiCacheStorage clear(%s) failed: %s", ns_dir, e
             )
         finally:
             if deferred_reserved:
                 with self._lock:
                     for name in deferred_reserved:
-                        self._evicting.discard(name)
+                        self._evicting.discard((ns_gen, name))
                     self._key_cond.notify_all()
             self._exit_dfs_user()
 

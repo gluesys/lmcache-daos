@@ -956,11 +956,11 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             with st._lock:
-                c0_reserved = "c0" in st._evicting
+                c0_reserved = (st._ns_gen, "c0") in st._evicting
             if c0_reserved and st.batch_exists(["c_idle"]) == 0:
                 break
             time.sleep(0.005)
-        self.assertIn("c0", st._evicting)
+        self.assertIn((st._ns_gen, "c0"), st._evicting)
         self.assertEqual(st.batch_exists(["c_idle"]), 0)
         self.assertTrue(t_clear.is_alive())
 
@@ -989,6 +989,125 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         self.assertEqual(stats["tracked_bytes"], 0)
         trash_files = [p for p in dfs._files if p.startswith(f"{st._ns_dir}/.trash/")]
         self.assertEqual(len(trash_files), 4)
+        st.close()
+
+    def test_clear_does_not_delete_new_namespace_entry_after_switch(self):
+        read_started = threading.Event()
+        release_read = threading.Event()
+        moved_ops: List[Tuple[str, str]] = []
+        removed_paths: List[str] = []
+        rec_lock = threading.Lock()
+        block_path_holder: List[str] = []
+
+        class SwitchGuardDfs(FakeDfs):
+            def read_obj_into(self, h: int, offset: int, length: int, cbuf) -> int:
+                path, _ = self._handles[h]
+                if block_path_holder and path == block_path_holder[0]:
+                    read_started.set()
+                    if not release_read.wait(timeout=5.0):
+                        raise TimeoutError("release_read not set")
+                return super().read_obj_into(h, offset, length, cbuf)
+
+            def move(self, parent: int, name: str, new_parent: int, new_name: str) -> None:
+                with rec_lock:
+                    src = f"{self._dir_objs[parent]}/{name}"
+                    dst = f"{self._dir_objs[new_parent]}/{new_name}"
+                    moved_ops.append((src, dst))
+                super().move(parent, name, new_parent, new_name)
+
+            def remove(self, path: str) -> bool:
+                with rec_lock:
+                    removed_paths.append(path)
+                return super().remove(path)
+
+        dfs = SwitchGuardDfs()
+        pool_a = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct", segs_per_page=1)
+        pool_b = FakeHostPool(num_pages=4, page_size=4, layout="page_first", segs_per_page=2)
+        page_bytes = pool_a.data[0].numel() * pool_a.data[0].element_size()
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 4,
+                "max_capacity_bytes": page_bytes * 4,
+                "delete_grace_s": 10.0,
+                "scan_on_start": False,
+            }
+        )
+        st = DaosHiCacheStorage(cfg, dfs=dfs)
+        st._evict_loop = lambda: None
+        st.register_mem_pool_host(pool_a)
+        old_ns_dir = st._ns_dir
+        old_gen = st._ns_gen
+        old_c0_path = f"{old_ns_dir}/c0"
+        block_path_holder.append(old_c0_path)
+
+        torch.manual_seed(707)
+        orig_a = torch.randn_like(pool_a.data[0])
+        pool_a.data[0].copy_(orig_a)
+        self.assertEqual(st.batch_set_v1(["c0"], torch.arange(0, 4, dtype=torch.int64)), [True])
+
+        read_res: List[List[bool]] = []
+
+        def _reader() -> None:
+            read_res.append(st.batch_get_v1(["c0"], torch.arange(4, 8, dtype=torch.int64)))
+
+        t_read = threading.Thread(target=_reader)
+        t_read.start()
+        self.assertTrue(read_started.wait(timeout=5.0))
+
+        t_clear = threading.Thread(target=st.clear)
+        t_clear.start()
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            with st._lock:
+                if (old_gen, "c0") in st._evicting:
+                    break
+            time.sleep(0.005)
+        self.assertIn((old_gen, "c0"), st._evicting)
+
+        # Register a different KV pool layout to switch namespace while clear() waits on old c0.
+        st.register_mem_pool_host(pool_b)
+        new_ns_dir = st._ns_dir
+        self.assertNotEqual(new_ns_dir, old_ns_dir)
+        new_c0_path = f"{new_ns_dir}/c0"
+
+        torch.manual_seed(808)
+        orig_b = torch.randn_like(pool_b.data[0])
+        pool_b.data[0].copy_(orig_b)
+        self.assertEqual(st.batch_set_v1(["c0"], torch.arange(0, 4, dtype=torch.int64)), [True])
+
+        # Record counts right after publishing new c0, then resume old read and join clear().
+        with rec_lock:
+            move_mark = len(moved_ops)
+            remove_mark = len(removed_paths)
+
+        release_read.set()
+        t_read.join(timeout=5.0)
+        t_clear.join(timeout=5.0)
+        self.assertFalse(t_read.is_alive())
+        self.assertFalse(t_clear.is_alive())
+
+        self.assertEqual(read_res, [[True]])
+        self.assertTrue(torch.equal(pool_a.data[1], orig_a))
+
+        # New namespace's c0 must remain intact and never be moved or removed by stale clear().
+        self.assertEqual(st.batch_exists(["c0"]), 1)
+        self.assertEqual(
+            st.batch_get_v1(["c0"], torch.arange(4, 8, dtype=torch.int64)), [True]
+        )
+        self.assertTrue(torch.equal(pool_b.data[1], orig_b))
+        self.assertEqual(st.report_stats()["tracked_objects"], 1)
+        self.assertEqual(st._evicting, set())
+        self.assertEqual(
+            [op for op in moved_ops[move_mark:] if op[0] == new_c0_path or op[1] == new_c0_path],
+            [],
+        )
+        self.assertEqual(
+            [p for p in removed_paths[remove_mark:] if p == new_c0_path],
+            [],
+        )
         st.close()
 
     def test_immediate_delete_blocks_concurrent_read_open_and_returns_miss(self):
