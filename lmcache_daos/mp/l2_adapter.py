@@ -1100,8 +1100,23 @@ class DaosL2Adapter(L2AdapterInterface):
     def delete(self, keys: List[ObjectKey]) -> None:
         """Remove unlocked keys. Runs synchronously (eviction is rare and the
         controller expects the accounting update to be visible on return)."""
+        # A key a store of this server is writing is skipped, as a locked one
+        # is; the rest are held against stores until the usage is settled.
+        # Otherwise a store could slip in between the object leaving its name
+        # and the usage record going: it would find the key still counted,
+        # announce nothing, and the delete would then take the count away
+        # from under the new object.
         with self._lock:
-            todo = [k for k in keys if self._locks.get(k, 0) == 0]
+            todo = [k for k in dict.fromkeys(keys)
+                    if self._locks.get(k, 0) == 0 and k not in self._storing]
+            for k in todo:
+                self._storing[k] = []
+        try:
+            self._delete_claimed(todo)
+        finally:
+            self._release_after_store(todo)
+
+    def _delete_claimed(self, todo: List[ObjectKey]) -> None:
         deleted: List[ObjectKey] = []
         sizes: List[int] = []
         for key in todo:

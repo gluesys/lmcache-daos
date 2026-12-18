@@ -421,6 +421,37 @@ def test_replacing_an_object_this_server_counted_does_not_count_it_twice():
     assert ad2.get_usage().total_bytes_used == 0
     ad2.close()
 
+    # A store of the key while its delete is between the move and the
+    # accounting: put off until the delete is done, then counted as new.
+    ad3, dfs3 = make(delete_grace_s=30)
+    _store(ad3, [k], [FakeObj(n, b"u" * n)])
+    moved, go = threading.Event(), threading.Event()
+    real_move3 = dfs3.move
+
+    def move3(*a, **kw):
+        r = real_move3(*a, **kw)
+        moved.set()
+        go.wait(5)
+        return r
+    dfs3.move = move3
+    deleter = threading.Thread(target=ad3.delete, args=([k],))
+    deleter.start()
+    assert moved.wait(5)
+    tid = ad3.submit_store_task([k], [FakeObj(n, b"v" * n)])
+    time.sleep(0.2)
+    assert not ad3.pop_completed_store_tasks(), "not before the delete has settled"
+    go.set()
+    deleter.join(5)
+    done = _wait_stores(ad3, [tid])
+    assert done[tid].is_successful() and done[tid].bytes_transferred() == n
+    dst = FakeObj(n)
+    assert _load(ad3, [k], [dst]).test(0) and bytes(dst.buf) == b"v" * n
+    assert ad3.get_usage().total_bytes_used == n
+    dfs3.move = real_move3
+    ad3.delete([k])
+    assert ad3.get_usage().total_bytes_used == 0
+    ad3.close()
+
     # Deleted by another server meanwhile: evicting it here gives the usage back.
     _store(ad, [k], [FakeObj(n, b"u" * n)])
     del dfs.files[next(p for p in dfs.files if "/.trash/" not in p)]
