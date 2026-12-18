@@ -1108,9 +1108,12 @@ class DaosL2Adapter(L2AdapterInterface):
             path = self._path(key)
             try:
                 size = self._dfs.stat_size(path)
+                gone = size is None or not self._discard(path)
+                # Only now, with the object known to be out of the way: a
+                # delete that failed leaves the key counted as it was.
                 with self._lock:
                     counted = self._announced.pop(key, None)
-                if size is None or not self._discard(path):
+                if gone:
                     if counted is not None:
                         # Gone already -- another server's delete -- but still
                         # in the usage this one reports. Give it back.

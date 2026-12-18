@@ -398,6 +398,29 @@ def test_replacing_an_object_this_server_counted_does_not_count_it_twice():
     ad.delete([k])
     assert ad.get_usage().total_bytes_used == 0
 
+    # A delete that fails changes nothing: the key stays counted once, through
+    # a repair of the object and to the delete that does work.
+    ad2, dfs2 = make(verify_checksum=True, delete_grace_s=30)
+    _store(ad2, [k], [FakeObj(n, b"u" * n)])
+    real_move, failed = dfs2.move, []
+
+    def move(*a, **kw):
+        if not failed:
+            failed.append(1)
+            raise OSError(5, "Input/output error")
+        return real_move(*a, **kw)
+    dfs2.move = move
+    ad2.delete([k])
+    path2 = next(p for p in dfs2.files if "/.trash/" not in p)
+    assert failed and ad2.get_usage().total_bytes_used == n, "still there, still counted"
+    dfs2.files[path2][n:n + 16] = bytes(16)            # same size, trailer damaged
+    assert not _load(ad2, [k], [FakeObj(n)]).test(0)
+    assert _store(ad2, [k], [FakeObj(n, b"u" * n)]).bytes_transferred() == n
+    assert ad2.get_usage().total_bytes_used == n
+    ad2.delete([k])
+    assert ad2.get_usage().total_bytes_used == 0
+    ad2.close()
+
     # Deleted by another server meanwhile: evicting it here gives the usage back.
     _store(ad, [k], [FakeObj(n, b"u" * n)])
     del dfs.files[next(p for p in dfs.files if "/.trash/" not in p)]
