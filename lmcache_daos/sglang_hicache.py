@@ -29,9 +29,9 @@ Design notes:
   ``mem_pool_host.get_page_buffer_meta(host_indices)``). Falls back cleanly to
   flat staging tensors for ``layer_first`` or pools without buffer metadata.
 * Raw page payload per DFS object (no custom framing header). Integrity against
-  torn/partial writes is enforced both by atomic publish (write temp +
-  ``dfs_move`` when enabled) and by exact byte-length verification on ``stat``
-  and ``read``.
+  torn/partial writes is enforced both by atomic publish (write unique temp
+  object + ``dfs_move``) and by exact byte-length verification on ``stat`` and
+  ``read``.
 * Model/topology/layout isolation via a deterministic namespace directory under
   ``root`` (matching SGLang's ``HiCacheFastFile`` identity fields), so
   different models, page sizes, layouts, or dtypes never collide in the same
@@ -157,9 +157,14 @@ class DaosHiCacheStorage(HiCacheStorage):
         self._verify_size: bool = _as_bool(
             _cfg_value(merged, "verify_size", "SGLANG_DAOS_VERIFY_SIZE", True), True
         )
-        self._atomic_write: bool = _as_bool(
+        atomic_write = _as_bool(
             _cfg_value(merged, "atomic_write", "SGLANG_DAOS_ATOMIC_WRITE", True), True
         )
+        if not atomic_write:
+            raise ValueError(
+                "DaosHiCacheStorage requires atomic publish; atomic_write=False is not supported"
+            )
+        self._atomic_write: bool = True
         self.enable_storage_metrics = bool(storage_config.enable_storage_metrics)
 
         self._is_writer: bool = bool(storage_config.is_storage_writer)
@@ -286,12 +291,12 @@ class DaosHiCacheStorage(HiCacheStorage):
         self._release_ns_dir_obj()
         self._dfs.mkdir_p(ns_dir)
         self._ns_dir = ns_dir
-        if self._atomic_write and hasattr(self._dfs, "lookup"):
+        if hasattr(self._dfs, "lookup") and hasattr(self._dfs, "move"):
             try:
                 self._ns_dir_obj = self._dfs.lookup(ns_dir)
             except Exception as e:
                 logger.warning(
-                    "DaosHiCacheStorage lookup(%s) failed (%s); disabling atomic rename",
+                    "DaosHiCacheStorage lookup(%s) failed (%s); atomic publish unavailable",
                     ns_dir,
                     e,
                 )
@@ -299,13 +304,41 @@ class DaosHiCacheStorage(HiCacheStorage):
         self._ns_ready = True
         logger.info("DaosHiCacheStorage namespace dir: %s", self._ns_dir)
 
-    def _release_ns_dir_obj(self) -> None:
-        if self._ns_dir_obj is not None and hasattr(self._dfs, "release"):
+    def _get_ns_dir_obj(self) -> Any:
+        dir_obj = self._ns_dir_obj
+        if dir_obj is not None:
+            return dir_obj
+        if not hasattr(self._dfs, "lookup"):
+            return None
+        ns_dir = self._ns_dir
+        try:
+            looked = self._dfs.lookup(ns_dir)
+        except Exception as e:
+            logger.warning(
+                "DaosHiCacheStorage lookup(%s) failed (%s)", ns_dir, e
+            )
+            return None
+        with self._lock:
+            if self._ns_dir_obj is None and self._ns_dir == ns_dir and not self._closed:
+                self._ns_dir_obj = looked
+                return looked
+            existing = self._ns_dir_obj if self._ns_dir == ns_dir and not self._closed else None
+        if hasattr(self._dfs, "release"):
             try:
-                self._dfs.release(self._ns_dir_obj)
+                self._dfs.release(looked)
             except Exception:
                 pass
-        self._ns_dir_obj = None
+        return existing
+
+    def _release_ns_dir_obj(self) -> None:
+        with self._lock:
+            dir_obj = self._ns_dir_obj
+            self._ns_dir_obj = None
+        if dir_obj is not None and hasattr(self._dfs, "release"):
+            try:
+                self._dfs.release(dir_obj)
+            except Exception:
+                pass
 
     @staticmethod
     def _probe_pool_direct_io(host_pool: Any) -> Tuple[bool, int]:
@@ -447,7 +480,11 @@ class DaosHiCacheStorage(HiCacheStorage):
     def _write_segments(
         self, key: str, pool_name: str, segments: Sequence[Tuple[int, int]]
     ) -> Tuple[bool, int]:
-        """Write (ptr, nbytes) memory segments to a DAOS object.
+        """Atomically write (ptr, nbytes) memory segments to a DAOS object.
+
+        Always stages into a unique temporary object and publishes via
+        ``dfs_move`` so readers and concurrent writers never observe torn bytes
+        or delete a page already published by another writer.
 
         Returns ``(ok, bytes_written)``; ``bytes_written == 0`` means the
         object was already present with the exact size (idempotent skip).
@@ -466,18 +503,18 @@ class DaosHiCacheStorage(HiCacheStorage):
             if have == total:
                 return True, 0
 
-            use_atomic = (
-                self._atomic_write
-                and self._ns_dir_obj is not None
-                and hasattr(self._dfs, "move")
-            )
-            if not use_atomic and have is not None:
-                # open_rdwr_create omits O_TRUNC; remove any mismatched object
-                # first so an oversized pre-existing entry leaves no tail bytes.
-                self._dfs.remove(final_path)
+            dir_obj = self._get_ns_dir_obj() if hasattr(self._dfs, "move") else None
+            if dir_obj is None:
+                logger.warning(
+                    "daos atomic publish unavailable for %s; refusing direct overwrite",
+                    final_path,
+                )
+                with self._lock:
+                    self._stats["errors"] += 1
+                return False, 0
 
-            tmp_name = self._next_tmp_name(name) if use_atomic else None
-            write_path = f"{self._ns_dir}/{tmp_name}" if tmp_name else final_path
+            tmp_name = self._next_tmp_name(name)
+            write_path = f"{self._ns_dir}/{tmp_name}"
 
             h = self._open_create_with_retry(write_path)
             created = True
@@ -501,26 +538,14 @@ class DaosHiCacheStorage(HiCacheStorage):
             handle, h = h, None
             self._dfs.close_obj(handle)
 
-            if tmp_name is not None:
-                try:
-                    self._dfs.move(self._ns_dir_obj, tmp_name, self._ns_dir_obj, name)
-                except DaosError as e:
-                    # Another writer may have published the identical page concurrently.
-                    if e.rc == errno.EEXIST and self._dfs.stat_size(final_path) == total:
-                        return True, 0
-                    raise
-                published = True
-            else:
-                final_size = self._dfs.stat_size(final_path)
-                if final_size != total:
-                    logger.warning(
-                        "daos non-atomic write size mismatch %s: got %s, expected %d",
-                        final_path,
-                        final_size,
-                        total,
-                    )
-                    return False, 0
-                published = True
+            try:
+                self._dfs.move(dir_obj, tmp_name, dir_obj, name)
+            except DaosError as e:
+                # Another writer may have published the identical page concurrently.
+                if e.rc == errno.EEXIST and self._dfs.stat_size(final_path) == total:
+                    return True, 0
+                raise
+            published = True
             return True, total
         except (DaosError, OSError, ValueError) as e:
             logger.warning("daos write failed %s: %s", final_path, e)

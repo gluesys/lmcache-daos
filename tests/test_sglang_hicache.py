@@ -435,19 +435,10 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         self.assertEqual(dfs._handles, {})
         st.close()
 
-    def test_non_atomic_overwrite_oversized_object_truncates_and_restores(self):
+    def test_overwrite_oversized_object_atomically_replaces_and_restores(self):
         dfs = FakeDfs()
         pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first", segs_per_page=2)
-        cfg = _make_cfg(
-            extra_config={
-                "pool": "p",
-                "container": "c",
-                "root": "/hc",
-                "workers": 4,
-                "atomic_write": False,
-            }
-        )
-        st = DaosHiCacheStorage(cfg, dfs=dfs)
+        st = DaosHiCacheStorage(_make_cfg(), dfs=dfs)
         st.register_mem_pool_host(pool)
 
         expected_bytes = pool.data[0].numel() * pool.data[0].element_size()
@@ -470,6 +461,123 @@ class TestDaosHiCacheStorage(unittest.TestCase):
             [True],
         )
         self.assertTrue(torch.equal(pool.data[1], orig))
+        st.close()
+
+    def test_concurrent_stale_stat_and_create_failure_preserves_published_page(self):
+        b_saw_intermediate = threading.Event()
+        a_finished = threading.Event()
+        b_observed_sizes: List[Optional[int]] = []
+        removed_paths: List[str] = []
+        rec_lock = threading.Lock()
+        target_path_holder: List[str] = []
+
+        class InterleavingFakeDfs(FakeDfs):
+            def stat_size(self, path: str) -> Optional[int]:
+                sz = super().stat_size(path)
+                if (
+                    threading.current_thread().name == "writer-b"
+                    and target_path_holder
+                    and path == target_path_holder[0]
+                ):
+                    with rec_lock:
+                        b_observed_sizes.append(sz)
+                    b_saw_intermediate.set()
+                    if not a_finished.wait(timeout=5.0):
+                        raise TimeoutError("writer-a did not finish in time")
+                return sz
+
+            def open_rdwr_create(self, path: str) -> int:
+                if threading.current_thread().name == "writer-b":
+                    raise DaosError(f"dfs_sys_open({path})", errno.EIO)
+                return super().open_rdwr_create(path)
+
+            def remove(self, path: str) -> bool:
+                with rec_lock:
+                    removed_paths.append(path)
+                return super().remove(path)
+
+        dfs = InterleavingFakeDfs()
+        pool_a = FakeHostPool(num_pages=4, page_size=4, layout="page_first", segs_per_page=2)
+        pool_b = FakeHostPool(num_pages=4, page_size=4, layout="page_first", segs_per_page=2)
+        st_a = DaosHiCacheStorage(_make_cfg(), dfs=dfs)
+        st_b = DaosHiCacheStorage(_make_cfg(), dfs=dfs)
+        st_a.register_mem_pool_host(pool_a)
+        st_b.register_mem_pool_host(pool_b)
+
+        expected_bytes = pool_a.data[0].numel() * pool_a.data[0].element_size()
+        final_path = st_a._entry_path("race_k", "kv")
+        target_path_holder.append(final_path)
+        # Pre-populate intermediate (partial) size that writer B observes before A publishes.
+        dfs._files[final_path] = bytearray(b"\x11" * (expected_bytes // 2))
+
+        torch.manual_seed(77)
+        orig_a = torch.randn_like(pool_a.data[0])
+        pool_a.data[0].copy_(orig_a)
+        pool_b.data[0].copy_(orig_a)
+
+        idx_write = torch.arange(0, 4, dtype=torch.int64)
+        res_b_holder: List[List[bool]] = []
+
+        def _run_b() -> None:
+            res_b_holder.append(st_b.batch_set_v1(["race_k"], idx_write))
+
+        tb = threading.Thread(target=_run_b, name="writer-b")
+        tb.start()
+        self.assertTrue(b_saw_intermediate.wait(timeout=5.0))
+
+        # Writer A publishes the full page and succeeds while writer B is paused.
+        res_a = st_a.batch_set_v1(["race_k"], idx_write)
+        self.assertEqual(res_a, [True])
+        a_finished.set()
+        tb.join(timeout=5.0)
+        self.assertFalse(tb.is_alive())
+
+        self.assertEqual(b_observed_sizes, [expected_bytes // 2])
+        self.assertEqual(res_b_holder, [[False]])
+        self.assertNotIn(final_path, removed_paths)
+        self.assertEqual(dfs.stat_size(final_path), expected_bytes)
+        self.assertEqual(st_a.batch_exists(["race_k"]), 1)
+        self.assertEqual(
+            st_a.batch_get_v1(["race_k"], torch.arange(4, 8, dtype=torch.int64)),
+            [True],
+        )
+        self.assertTrue(torch.equal(pool_a.data[1], orig_a))
+        self.assertEqual([p for p in dfs._files if "/.tmp." in p], [])
+        st_a.close()
+        st_b.close()
+
+    def test_atomic_publish_required_refuses_direct_overwrite(self):
+        dfs = FakeDfs()
+        bad_cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 4,
+                "atomic_write": False,
+            }
+        )
+        with self.assertRaises(ValueError):
+            DaosHiCacheStorage(bad_cfg, dfs=dfs)
+
+        class LookupFailDfs(FakeDfs):
+            def lookup(self, path: str) -> int:
+                raise DaosError(f"dfs_lookup({path})", errno.EIO)
+
+        dfs_no_atomic = LookupFailDfs()
+        pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct")
+        st = DaosHiCacheStorage(_make_cfg(), dfs=dfs_no_atomic)
+        st.register_mem_pool_host(pool)
+
+        final_path = st._entry_path("protected_k", "kv")
+        sentinel = bytearray(b"existing-partial")
+        dfs_no_atomic._files[final_path] = bytearray(sentinel)
+
+        res = st.batch_set_v1(["protected_k"], torch.arange(0, 4, dtype=torch.int64))
+        self.assertEqual(res, [False])
+        # Direct overwrite/removal of shared final_path must never occur.
+        self.assertEqual(dfs_no_atomic._files[final_path], sentinel)
+        self.assertEqual(st.report_stats()["errors"], 1)
         st.close()
 
     def test_dynamic_factory_class_load(self):
