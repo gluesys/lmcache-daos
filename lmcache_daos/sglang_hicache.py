@@ -49,6 +49,7 @@ import logging
 import os
 import threading
 import time
+import uuid
 from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import torch
@@ -172,6 +173,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             thread_name_prefix=f"DaosHiCache-{storage_config.tp_rank}",
         )
         self._lock = threading.Lock()
+        self._instance_id: str = uuid.uuid4().hex[:16]
         self._tmp_seq = 0
         self._closed = False
         self._stats: Dict[str, Any] = {
@@ -223,7 +225,7 @@ class DaosHiCacheStorage(HiCacheStorage):
         )
 
     def _warm_up(self) -> None:
-        probe_path = f"{self._root}/.daos-sgl-probe.{os.getpid()}"
+        probe_path = f"{self._root}/.daos-sgl-probe.{os.getpid()}.{self._instance_id}"
         t0 = time.monotonic()
         try:
             r = warm_up_all_targets(
@@ -372,7 +374,7 @@ class DaosHiCacheStorage(HiCacheStorage):
         with self._lock:
             self._tmp_seq += 1
             seq = self._tmp_seq
-        return f".tmp.{os.getpid()}.{seq}.{name[:32]}"
+        return f".tmp.{os.getpid()}.{self._instance_id}.{seq}.{name[:32]}"
 
     def _open_create_with_retry(self, path: str):
         for attempt in range(_CREATE_RETRY_LIMIT):
@@ -436,6 +438,12 @@ class DaosHiCacheStorage(HiCacheStorage):
                 self._stats["errors"] += 1
             return False, 0
 
+    def _cleanup_unpublished(self, path: str) -> None:
+        try:
+            self._dfs.remove(path)
+        except Exception as cleanup_err:
+            logger.warning("daos cleanup remove failed %s: %s", path, cleanup_err)
+
     def _write_segments(
         self, key: str, pool_name: str, segments: Sequence[Tuple[int, int]]
     ) -> Tuple[bool, int]:
@@ -449,6 +457,10 @@ class DaosHiCacheStorage(HiCacheStorage):
         name = self._entry_name(key, pool_name)
         final_path = f"{self._ns_dir}/{name}"
         total = sum(n for _, n in segments)
+        write_path: Optional[str] = None
+        h = None
+        created = False
+        published = False
         try:
             have = self._dfs.stat_size(final_path)
             if have == total:
@@ -459,49 +471,72 @@ class DaosHiCacheStorage(HiCacheStorage):
                 and self._ns_dir_obj is not None
                 and hasattr(self._dfs, "move")
             )
+            if not use_atomic and have is not None:
+                # open_rdwr_create omits O_TRUNC; remove any mismatched object
+                # first so an oversized pre-existing entry leaves no tail bytes.
+                self._dfs.remove(final_path)
+
             tmp_name = self._next_tmp_name(name) if use_atomic else None
             write_path = f"{self._ns_dir}/{tmp_name}" if tmp_name else final_path
 
             h = self._open_create_with_retry(write_path)
-            try:
-                off = 0
-                for ptr, n in segments:
-                    if n == 0:
-                        continue
-                    cbuf = (ctypes.c_char * n).from_address(ptr)
-                    wrote = self._dfs.write_obj_from(h, off, n, cbuf)
-                    if wrote != n:
-                        logger.warning(
-                            "daos short write %s at +%d: %d/%d",
-                            write_path,
-                            off,
-                            wrote,
-                            n,
-                        )
-                        self._dfs.close_obj(h)
-                        h = None
-                        self._dfs.remove(write_path)
-                        return False, 0
-                    off += n
-            finally:
-                if h is not None:
-                    self._dfs.close_obj(h)
+            created = True
+            off = 0
+            for ptr, n in segments:
+                if n == 0:
+                    continue
+                cbuf = (ctypes.c_char * n).from_address(ptr)
+                wrote = self._dfs.write_obj_from(h, off, n, cbuf)
+                if wrote != n:
+                    logger.warning(
+                        "daos short write %s at +%d: %d/%d",
+                        write_path,
+                        off,
+                        wrote,
+                        n,
+                    )
+                    return False, 0
+                off += n
+
+            handle, h = h, None
+            self._dfs.close_obj(handle)
 
             if tmp_name is not None:
                 try:
                     self._dfs.move(self._ns_dir_obj, tmp_name, self._ns_dir_obj, name)
                 except DaosError as e:
                     # Another writer may have published the identical page concurrently.
-                    self._dfs.remove(write_path)
                     if e.rc == errno.EEXIST and self._dfs.stat_size(final_path) == total:
                         return True, 0
                     raise
+                published = True
+            else:
+                final_size = self._dfs.stat_size(final_path)
+                if final_size != total:
+                    logger.warning(
+                        "daos non-atomic write size mismatch %s: got %s, expected %d",
+                        final_path,
+                        final_size,
+                        total,
+                    )
+                    return False, 0
+                published = True
             return True, total
         except (DaosError, OSError, ValueError) as e:
             logger.warning("daos write failed %s: %s", final_path, e)
             with self._lock:
                 self._stats["errors"] += 1
             return False, 0
+        finally:
+            if h is not None:
+                try:
+                    self._dfs.close_obj(h)
+                except Exception as close_err:
+                    logger.warning(
+                        "daos cleanup close failed %s: %s", write_path, close_err
+                    )
+            if created and not published and write_path is not None:
+                self._cleanup_unpublished(write_path)
 
     def _parallel_map(self, fn: Callable, items: Sequence[Any]) -> list:
         if len(items) <= 1 or self._workers <= 1:

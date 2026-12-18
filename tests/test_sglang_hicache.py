@@ -4,10 +4,10 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import ctypes
 import errno
 import os
-import tempfile
 import threading
 import unittest
 from typing import Dict, List, Optional, Tuple
@@ -74,7 +74,9 @@ class FakeDfs:
 
     def open_rdwr_create(self, path: str) -> int:
         with self._lock:
-            self._files[path] = bytearray()
+            # Mirror DfsSys.open_rdwr_create (DFS_RDWR | O_CREAT without O_TRUNC):
+            # preserve existing bytes when opening an already-present object.
+            self._files.setdefault(path, bytearray())
             h = self._next_h
             self._next_h += 1
             self._handles[h] = (path, "rw")
@@ -334,6 +336,140 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         st.clear()
         self.assertEqual(st.batch_exists(["p0", "p1", "p2"]), 0)
         self.assertIn("/hc/other-ns/keep", dfs._files)
+        st.close()
+
+    def test_concurrent_same_pid_instances_use_distinct_temp_paths(self):
+        open_barrier = threading.Barrier(2, timeout=5.0)
+        move_barrier = threading.Barrier(2, timeout=5.0)
+        opened_tmp_paths: List[str] = []
+        rec_lock = threading.Lock()
+
+        class InterleavingFakeDfs(FakeDfs):
+            def open_rdwr_create(self, path: str) -> int:
+                h = super().open_rdwr_create(path)
+                if "/.tmp." in path:
+                    with rec_lock:
+                        opened_tmp_paths.append(path)
+                    open_barrier.wait()
+                return h
+
+            def move(self, parent: int, name: str, new_parent: int, new_name: str) -> None:
+                if name.startswith(".tmp."):
+                    move_barrier.wait()
+                super().move(parent, name, new_parent, new_name)
+
+        dfs = InterleavingFakeDfs()
+        pool1 = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct", segs_per_page=1)
+        pool2 = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct", segs_per_page=1)
+        st1 = DaosHiCacheStorage(_make_cfg(), dfs=dfs)
+        st2 = DaosHiCacheStorage(_make_cfg(), dfs=dfs)
+        st1.register_mem_pool_host(pool1)
+        st2.register_mem_pool_host(pool2)
+
+        torch.manual_seed(123)
+        orig = torch.randn_like(pool1.data[0])
+        pool1.data[0].copy_(orig)
+        pool2.data[0].copy_(orig)
+
+        idx_write = torch.arange(0, 4, dtype=torch.int64)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            f1 = ex.submit(st1.batch_set_v1, ["same_k"], idx_write)
+            f2 = ex.submit(st2.batch_set_v1, ["same_k"], idx_write)
+            res1, res2 = f1.result(timeout=5.0), f2.result(timeout=5.0)
+
+        self.assertEqual(res1, [True])
+        self.assertEqual(res2, [True])
+        self.assertEqual(len(opened_tmp_paths), 2)
+        self.assertEqual(len(set(opened_tmp_paths)), 2)
+        self.assertEqual([p for p in dfs._files if "/.tmp." in p], [])
+
+        self.assertEqual(st1.batch_exists(["same_k"]), 1)
+        self.assertEqual(
+            st1.batch_get_v1(["same_k"], torch.arange(4, 8, dtype=torch.int64)), [True]
+        )
+        self.assertTrue(torch.equal(pool1.data[1], orig))
+        st1.close()
+        st2.close()
+
+    def test_write_daos_error_cleans_up_temp_object(self):
+        class FailSecondSegDfs(FakeDfs):
+            def __init__(self) -> None:
+                super().__init__()
+                self.write_calls = 0
+                self.fail_remove = False
+
+            def write_obj_from(self, h: int, offset: int, length: int, cbuf) -> int:
+                self.write_calls += 1
+                if self.write_calls % 2 == 0:
+                    raise DaosError("dfs_sys_write", errno.EIO)
+                return super().write_obj_from(h, offset, length, cbuf)
+
+            def remove(self, path: str) -> bool:
+                if self.fail_remove:
+                    raise DaosError(f"dfs_sys_remove_type({path})", errno.EACCES)
+                return super().remove(path)
+
+        dfs = FailSecondSegDfs()
+        pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first", segs_per_page=2)
+        st = DaosHiCacheStorage(_make_cfg(), dfs=dfs)
+        st.register_mem_pool_host(pool)
+
+        torch.manual_seed(11)
+        pool.data[0].copy_(torch.randn_like(pool.data[0]))
+
+        res = st.batch_set_v1(["err_k"], torch.arange(0, 4, dtype=torch.int64))
+        self.assertEqual(res, [False])
+        self.assertEqual(dfs.write_calls, 2)
+        self.assertNotIn(st._entry_path("err_k", "kv"), dfs._files)
+        self.assertEqual([p for p in dfs._files if "/.tmp." in p], [])
+        self.assertEqual(dfs._handles, {})
+        self.assertEqual(st.report_stats()["errors"], 1)
+
+        # Cleanup failure must be logged separately without masking the write error.
+        dfs.fail_remove = True
+        with self.assertLogs("lmcache_daos.sglang_hicache", level="WARNING") as cm:
+            res2 = st.batch_set_v1(["err_k2"], torch.arange(0, 4, dtype=torch.int64))
+        self.assertEqual(res2, [False])
+        self.assertTrue(any("daos write failed" in m for m in cm.output))
+        self.assertTrue(any("daos cleanup remove failed" in m for m in cm.output))
+        self.assertEqual(dfs._handles, {})
+        st.close()
+
+    def test_non_atomic_overwrite_oversized_object_truncates_and_restores(self):
+        dfs = FakeDfs()
+        pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first", segs_per_page=2)
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 4,
+                "atomic_write": False,
+            }
+        )
+        st = DaosHiCacheStorage(cfg, dfs=dfs)
+        st.register_mem_pool_host(pool)
+
+        expected_bytes = pool.data[0].numel() * pool.data[0].element_size()
+        path_k = st._entry_path("oversized_k", "kv")
+        dfs._files[path_k] = bytearray(b"\xab" * (expected_bytes + 37))
+        self.assertEqual(st.batch_exists(["oversized_k"]), 0)
+
+        torch.manual_seed(55)
+        pool.data[0].copy_(torch.randn_like(pool.data[0]))
+        orig = pool.data[0].clone()
+
+        self.assertEqual(
+            st.batch_set_v1(["oversized_k"], torch.arange(0, 4, dtype=torch.int64)),
+            [True],
+        )
+        self.assertEqual(dfs.stat_size(path_k), expected_bytes)
+        self.assertEqual(st.batch_exists(["oversized_k"]), 1)
+        self.assertEqual(
+            st.batch_get_v1(["oversized_k"], torch.arange(4, 8, dtype=torch.int64)),
+            [True],
+        )
+        self.assertTrue(torch.equal(pool.data[1], orig))
         st.close()
 
     def test_dynamic_factory_class_load(self):
