@@ -414,6 +414,12 @@ python3 -m sglang.launch_server \
   기본 `cache` 모드는 저장과 prefetch 가 호스트 L2 용량(prefetch 한도 0.5×)에 묶인다.
 - `page_first` / `page_first_direct` 에서는 SGLang pinned `HostKVCache` 페이지(하이브리드
   모델의 `MambaPoolHost` 다중 세그먼트 포함)와 DAOS 사이에 중간 복사 없이 직접 I/O 한다.
+- **용량 상한·축출·지연 삭제(선택)**: `extra_config` 에 `max_capacity_gb`(또는 `max_capacity_bytes`,
+  기본 `0` = 무제한), `eviction_policy`(`"s3fifo"` 기본 / `"lru"`), `eviction_low_water`(기본 `0.9`),
+  `delete_grace_s`(기본 `10.0`, `<ns_dir>/.trash` 지연 삭제 후 회수), `scan_on_start`(기본 `true`,
+  기동 시 기존 객체 회계)를 지정할 수 있다. MP 모드와 동일하게 `.trash` 지연 삭제를 쓰므로
+  읽기 중 객체가 즉시 제거되지 않으며, 같은 네임스페이스를 공유하는 모든 작성자가 지연 삭제를
+  유지해야 한다.
 - `lmcache_daos.mp.server` 도 LMCache 0.5.9 + SGLang `--enable-lmcache` 로 동작하지만,
   SGLang 1.0.0 과 LMCache 0.5.9 간 `grpcio`/`protobuf`/`opentelemetry`/`numpy` 의존성 충돌이
   있고 동시 부하(`C=8`, 17.25 GB / 8 GB DRAM)에서도 HiCache `buffer_only` 가 더 빠르다

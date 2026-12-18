@@ -137,6 +137,8 @@ class FakeDfs:
 
     def remove(self, path: str) -> bool:
         with self._lock:
+            if path in self._dirs:
+                raise DaosError(f"dfs_sys_remove_type({path})", errno.EISDIR)
             return self._files.pop(path, None) is not None
 
     def iterdir(self, path: str = "/"):
@@ -147,7 +149,12 @@ class FakeDfs:
                 for k in self._files
                 if k.startswith(prefix) and "/" not in k[len(prefix) :]
             ]
-        yield from names
+            dirs = [
+                d[len(prefix) :]
+                for d in self._dirs
+                if d.startswith(prefix) and "/" not in d[len(prefix) :]
+            ]
+        yield from sorted(set(names) | set(dirs))
 
     def close(self) -> None:
         self.closed = True
@@ -633,6 +640,318 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         self.assertTrue(torch.equal(dsts[0], v0))
         self.assertTrue(torch.equal(dsts[1], v1))
         st.close()
+
+    def test_capacity_s3fifo_eviction_and_deferred_trash_reap(self):
+        dfs = FakeDfs()
+        now = [1000.0]
+        pool = FakeHostPool(num_pages=6, page_size=4, layout="page_first_direct")
+        page_bytes = pool.data[0].numel() * pool.data[0].element_size()
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 4,
+                "max_capacity_bytes": page_bytes * 3,
+                "eviction_policy": "s3fifo",
+                "eviction_low_water": 0.6,
+                "delete_grace_s": 10.0,
+                "scan_on_start": False,
+            }
+        )
+        st = DaosHiCacheStorage(cfg, dfs=dfs, clock=lambda: now[0])
+        st.register_mem_pool_host(pool)
+
+        torch.manual_seed(301)
+        pool.data[0:4].copy_(torch.randn_like(pool.data[0:4]))
+
+        # Write k0 and read it once so S3-FIFO protects it as warm.
+        self.assertEqual(st.batch_set_v1(["k0"], torch.arange(0, 4, dtype=torch.int64)), [True])
+        self.assertEqual(st.batch_get_v1(["k0"], torch.arange(16, 20, dtype=torch.int64)), [True])
+        # Write 3 unread one-time pages sequentially so S-queue order is deterministic.
+        for idx, k in enumerate(("k1", "k2", "k3"), start=1):
+            self.assertEqual(
+                st.batch_set_v1([k], torch.arange(idx * 4, (idx + 1) * 4, dtype=torch.int64)),
+                [True],
+            )
+        st.evict_now()
+
+        stats = st.report_stats()
+        self.assertLessEqual(stats["tracked_bytes"], page_bytes * 3)
+        self.assertGreaterEqual(stats["evicted_objects"], 2)
+        self.assertGreaterEqual(stats["evict_trashed"], 2)
+        # Warm page k0 must survive S3-FIFO eviction of unread pages.
+        self.assertEqual(st.batch_exists(["k0"]), 1)
+        self.assertEqual(st.batch_exists(["k1"]), 0)
+
+        # Evicted entries reside in .trash and are NOT reaped before grace expires.
+        trash_prefix = f"{st._ns_dir}/.trash/"
+        trashed_files = [p for p in dfs._files if p.startswith(trash_prefix)]
+        self.assertGreaterEqual(len(trashed_files), 2)
+
+        # Plant a foreign trash entry from another replica to check clock-skew grace.
+        foreign_due_ms = int((1000.0 + 10.0) * 1000)
+        foreign_path = f"{trash_prefix}{foreign_due_ms:x}.otherreplica0000.1"
+        dfs._files[foreign_path] = bytearray(b"old-foreign")
+
+        now[0] = 1009.5
+        st.reap_trash_now()
+        self.assertEqual(st.report_stats()["evict_reaped"], 0)
+        self.assertIn(foreign_path, dfs._files)
+
+        # At 1010.5: own entries are due, foreign entry still within +2.0s clock skew.
+        now[0] = 1010.5
+        st.reap_trash_now()
+        self.assertGreaterEqual(st.report_stats()["evict_reaped"], 2)
+        self.assertIn(foreign_path, dfs._files)
+
+        # At 1012.5: foreign entry is past due + clock skew and is reaped too.
+        now[0] = 1012.5
+        st.reap_trash_now()
+        self.assertEqual([p for p in dfs._files if p.startswith(trash_prefix)], [])
+        st.close()
+
+    def test_capacity_lru_policy_and_immediate_delete_grace_zero(self):
+        dfs = FakeDfs()
+        pool = FakeHostPool(num_pages=6, page_size=4, layout="page_first_direct")
+        page_bytes = pool.data[0].numel() * pool.data[0].element_size()
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 4,
+                "max_capacity_bytes": page_bytes * 3,
+                "eviction_policy": "lru",
+                "eviction_low_water": 0.75,
+                "delete_grace_s": 0.0,
+                "scan_on_start": False,
+            }
+        )
+        st = DaosHiCacheStorage(cfg, dfs=dfs)
+        st.register_mem_pool_host(pool)
+
+        pool.data[0:4].fill_(2.5)
+        self.assertEqual(
+            st.batch_set_v1(["a", "b", "c"], torch.arange(0, 12, dtype=torch.int64)),
+            [True, True, True],
+        )
+        # Touch 'a' so LRU order becomes: b (oldest), c, a (MRU).
+        self.assertEqual(st.batch_get_v1(["a"], torch.arange(16, 20, dtype=torch.int64)), [True])
+        # Writing 'd' pushes total to 4*P > 3*P; low=2.25*P evicts b and c, keeping a and d.
+        self.assertEqual(st.batch_set_v1(["d"], torch.arange(12, 16, dtype=torch.int64)), [True])
+        st.evict_now()
+
+        self.assertEqual(st.batch_exists(["b"]), 0)
+        self.assertEqual(st.batch_exists(["c"]), 0)
+        self.assertEqual(st.batch_exists(["a"]), 1)
+        self.assertEqual(st.batch_exists(["d"]), 1)
+        self.assertNotIn(f"{st._ns_dir}/.trash", dfs._dirs)
+        self.assertEqual(st.report_stats()["evict_trashed"], 0)
+        st.close()
+
+    def test_startup_scan_accounts_preexisting_objects_and_evicts_old_first(self):
+        dfs = FakeDfs()
+        pool = FakeHostPool(num_pages=6, page_size=4, layout="page_first_direct")
+        page_bytes = pool.data[0].numel() * pool.data[0].element_size()
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 4,
+                "max_capacity_bytes": page_bytes * 3,
+                "eviction_policy": "s3fifo",
+                "eviction_low_water": 0.7,
+                "delete_grace_s": 0.0,
+                "scan_on_start": True,
+            }
+        )
+        # Pre-populate the exact namespace dir before the backend starts.
+        probe_st = DaosHiCacheStorage(_make_cfg(), dfs=dfs)
+        ns_dir = f"/hc/{probe_st._compute_namespace(pool)}"
+        probe_st.close()
+        dfs.mkdir_p(f"{ns_dir}/.trash")
+        for k in ("old0", "old1", "old2"):
+            dfs._files[f"{ns_dir}/{k}"] = bytearray(b"\x22" * page_bytes)
+        dfs._files[f"{ns_dir}/.tmp.999.stale"] = bytearray(b"\x99" * page_bytes)
+        dfs._files[f"{ns_dir}/.trash/deadbeef.other00000000000.1"] = bytearray(b"trash")
+
+        st = DaosHiCacheStorage(cfg, dfs=dfs)
+        st.register_mem_pool_host(pool)
+        self.assertTrue(st.wait_for_scan(timeout=5.0))
+
+        stats = st.report_stats()
+        self.assertTrue(stats["scan_done"])
+        self.assertEqual(stats["scan_objects"], 3)
+        self.assertEqual(stats["scan_bytes"], page_bytes * 3)
+        self.assertEqual(stats["tracked_bytes"], page_bytes * 3)
+
+        # Reading old1 promotes it from startup queue O to main queue M.
+        self.assertEqual(st.batch_get_v1(["old1"], torch.arange(0, 4, dtype=torch.int64)), [True])
+        # Writing new0 pushes total over capacity; unread startup objects leave first.
+        pool.data[1].fill_(4.0)
+        self.assertEqual(st.batch_set_v1(["new0"], torch.arange(4, 8, dtype=torch.int64)), [True])
+        st.evict_now()
+
+        self.assertEqual(st.batch_exists(["old0"]), 0)
+        self.assertEqual(st.batch_exists(["old1"]), 1)
+        self.assertEqual(st.batch_exists(["new0"]), 1)
+        st.close()
+
+    def test_eviction_skips_inflight_read_and_preserves_accounting_on_error(self):
+        read_started = threading.Event()
+        release_read = threading.Event()
+
+        class BlockingEvictDfs(FakeDfs):
+            def __init__(self) -> None:
+                super().__init__()
+                self.block_key: Optional[str] = None
+                self.fail_trash_move = False
+
+            def read_obj_into(self, h: int, offset: int, length: int, cbuf) -> int:
+                path, _ = self._handles[h]
+                if self.block_key and path.endswith("/" + self.block_key):
+                    read_started.set()
+                    if not release_read.wait(timeout=5.0):
+                        raise TimeoutError("release_read not set")
+                return super().read_obj_into(h, offset, length, cbuf)
+
+            def move(self, parent: int, name: str, new_parent: int, new_name: str) -> None:
+                if self.fail_trash_move and self._dir_objs[new_parent].endswith("/.trash"):
+                    raise DaosError(f"dfs_move({name}->trash)", errno.EIO)
+                super().move(parent, name, new_parent, new_name)
+
+        dfs = BlockingEvictDfs()
+        pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct")
+        page_bytes = pool.data[0].numel() * pool.data[0].element_size()
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 4,
+                "max_capacity_bytes": page_bytes,
+                "eviction_policy": "lru",
+                "eviction_low_water": 0.5,
+                "delete_grace_s": 0.0,
+                "scan_on_start": False,
+            }
+        )
+        st = DaosHiCacheStorage(cfg, dfs=dfs)
+        st.register_mem_pool_host(pool)
+
+        torch.manual_seed(404)
+        orig = torch.randn_like(pool.data[0])
+        pool.data[0].copy_(orig)
+        self.assertEqual(st.batch_set_v1(["pin_k"], torch.arange(0, 4, dtype=torch.int64)), [True])
+
+        # Hold a read in-flight on pin_k while writing a second key that forces eviction.
+        dfs.block_key = "pin_k"
+        read_res: List[List[bool]] = []
+
+        def _reader() -> None:
+            read_res.append(st.batch_get_v1(["pin_k"], torch.arange(8, 12, dtype=torch.int64)))
+
+        t = threading.Thread(target=_reader)
+        t.start()
+        self.assertTrue(read_started.wait(timeout=5.0))
+
+        pool.data[1].fill_(5.0)
+        self.assertEqual(st.batch_set_v1(["other_k"], torch.arange(4, 8, dtype=torch.int64)), [True])
+        st.evict_now()
+        # pin_k must remain untouched while its read is active.
+        self.assertIn(st._entry_path("pin_k", "kv"), dfs._files)
+
+        release_read.set()
+        t.join(timeout=5.0)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(read_res, [[True]])
+        self.assertTrue(torch.equal(pool.data[2], orig))
+        st.close()
+
+        # Verify failed trash move keeps entry in capacity accounting.
+        dfs2 = BlockingEvictDfs()
+        dfs2.fail_trash_move = True
+        cfg2 = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 4,
+                "max_capacity_bytes": page_bytes,
+                "eviction_policy": "lru",
+                "eviction_low_water": 0.5,
+                "delete_grace_s": 5.0,
+                "scan_on_start": False,
+            }
+        )
+        st2 = DaosHiCacheStorage(cfg2, dfs=dfs2)
+        st2.register_mem_pool_host(pool)
+        self.assertEqual(st2.batch_set_v1(["e0", "e1"], torch.arange(0, 8, dtype=torch.int64)), [True, True])
+        self.assertEqual(st2.evict_now(), 0)
+        self.assertEqual(st2.report_stats()["tracked_objects"], 2)
+        self.assertGreaterEqual(st2.report_stats()["errors"], 1)
+        st2.close()
+
+    def test_clear_with_capacity_uses_trash_and_resets_accounting(self):
+        dfs = FakeDfs()
+        pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct")
+        page_bytes = pool.data[0].numel() * pool.data[0].element_size()
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 4,
+                "max_capacity_bytes": page_bytes * 4,
+                "delete_grace_s": 10.0,
+                "scan_on_start": False,
+            }
+        )
+        st = DaosHiCacheStorage(cfg, dfs=dfs)
+        st.register_mem_pool_host(pool)
+        self.assertEqual(st.batch_set_v1(["c0", "c1"], torch.arange(0, 8, dtype=torch.int64)), [True, True])
+        st.clear()
+        stats = st.report_stats()
+        self.assertEqual(stats["tracked_objects"], 0)
+        self.assertEqual(stats["tracked_bytes"], 0)
+        self.assertEqual(st.batch_exists(["c0", "c1"]), 0)
+        trash_files = [p for p in dfs._files if p.startswith(f"{st._ns_dir}/.trash/")]
+        self.assertEqual(len(trash_files), 2)
+        st.close()
+
+    def test_capacity_config_validation_and_non_writer_disables_eviction(self):
+        dfs = FakeDfs()
+        for bad_extra in (
+            {"max_capacity_gb": -1},
+            {"max_capacity_bytes": True},
+            {"eviction_policy": "random"},
+            {"eviction_low_water": 1.0},
+            {"eviction_low_water": 0.0},
+            {"delete_grace_s": -0.5},
+        ):
+            extra = {"pool": "p", "container": "c", "root": "/hc"}
+            extra.update(bad_extra)
+            with self.assertRaises(ValueError):
+                DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=dfs)
+
+        st_ro = DaosHiCacheStorage(
+            _make_cfg(
+                is_mla_model=True,
+                tp_rank=1,
+                tp_size=2,
+                extra_config={
+                    "pool": "p",
+                    "container": "c",
+                    "root": "/hc",
+                    "max_capacity_bytes": 256,
+                },
+            ),
+            dfs=dfs,
+        )
+        self.assertIsNone(st_ro._cap_index)
+        st_ro.close()
 
     def test_dynamic_factory_class_load(self):
         cls = StorageBackendFactory._load_backend_class(
