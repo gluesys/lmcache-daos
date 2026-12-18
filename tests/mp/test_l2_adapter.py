@@ -303,39 +303,53 @@ def test_damaged_trailer_is_a_miss():
     ad.close()
 
 
-def test_second_store_of_a_key_leaves_the_first_ones_object_alone():
-    """With the trailer on, a store used to leave the object at the
-    bare-payload size until its last write; a second store of the same key
-    took that for the other layout and moved it to the trash."""
-    dfs = FakeDfs()
-    ad, _ = make(dfs=dfs, verify_checksum=True, delete_grace_s=30)
-    n = 4096
-    k = key(11)
-    in_payload, go = threading.Event(), threading.Event()
-    real = dfs.write_obj_from
+def _wait_stores(ad, tids, timeout=5.0):
+    done, end = {}, time.time() + timeout
+    while time.time() < end and not all(t in done for t in tids):
+        done.update(ad.pop_completed_store_tasks())
+        time.sleep(0.01)
+    return done
 
-    def slow(h, offset, length, src):
-        if offset == 0 and not in_payload.is_set():
-            in_payload.set()                           # first store, mid-way
-            go.wait(5)
-        return real(h, offset, length, src)
-    dfs.write_obj_from = slow
-    out = {}
-    first = threading.Thread(target=lambda: out.update(a=ad._store_one((k, FakeObj(n, b"s" * n)))))
-    second = threading.Thread(target=lambda: out.update(b=ad._store_one((k, FakeObj(n, b"s" * n)))))
-    first.start()
-    assert in_payload.wait(5)
-    second.start()
-    time.sleep(0.3)
-    assert "b" not in out, "the object has its final size, but is not stored yet"
-    go.set()
-    first.join(5)
-    second.join(5)
-    assert out == {"a": n, "b": 0}, out
-    assert not any("/.trash/" in p for p in dfs.files), "nothing was moved away"
-    dst = FakeObj(n)
-    assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
-    ad.close()
+
+def test_later_stores_of_a_key_are_put_off_and_hold_no_worker():
+    """An object has its final size before its payload is all there, so a
+    second store that only looked at the size would call it stored. It is put
+    off until the first is done -- without sitting on a thread that loads of
+    other keys need."""
+    for cksum in (True, False):
+        dfs = FakeDfs()
+        ad, _ = make(dfs=dfs, verify_checksum=cksum, delete_grace_s=30)
+        n = 4096
+        k, other = key(11), key(15)
+        _store(ad, [other], [FakeObj(n, b"z" * n)])
+        in_payload, go = threading.Event(), threading.Event()
+        real = dfs.write_obj_from
+
+        def slow(h, offset, length, src):
+            if offset == 0 and not in_payload.is_set():
+                in_payload.set()                       # first store, mid-way
+                go.wait(5)
+            return real(h, offset, length, src)
+        dfs.write_obj_from = slow
+        first = ad.submit_store_task([k], [FakeObj(n, b"s" * n)])
+        assert in_payload.wait(5)
+        # more of them than there are workers of either kind
+        later = [ad.submit_store_task([k], [FakeObj(n, b"s" * n)]) for _ in range(12)]
+        time.sleep(0.3)
+        assert not ad.pop_completed_store_tasks(), "final size, but not stored yet"
+        dst = FakeObj(n)
+        assert _load(ad, [other], [dst]).test(0) and bytes(dst.buf) == b"z" * n, \
+            "a load of another key gets through meanwhile"
+        go.set()
+        done = _wait_stores(ad, [first] + later)
+        assert done[first].is_successful() and done[first].bytes_transferred() == n
+        assert all(done[t].is_successful() and done[t].bytes_transferred() == 0 for t in later)
+        assert not any("/.trash/" in p for p in dfs.files), "nothing was moved away"
+        assert ad.report_status()["store_deferred"] >= 12
+        assert ad.get_usage().total_bytes_used == 2 * n
+        dst = FakeObj(n)
+        assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
+        ad.close()
 
 
 def test_second_store_does_not_report_success_for_an_object_the_first_fails_on():
@@ -354,20 +368,42 @@ def test_second_store_does_not_report_success_for_an_object_the_first_fails_on()
                 return real(h, offset, length // 2, src)   # the first one's: short
             return real(h, offset, length, src)
         dfs.write_obj_from = torn
-        out = {}
-        first = threading.Thread(target=lambda: out.update(a=ad._store_one((k, FakeObj(n, b"s" * n)))))
-        second = threading.Thread(target=lambda: out.update(b=ad._store_one((k, FakeObj(n, b"s" * n)))))
-        first.start()
+        first = ad.submit_store_task([k], [FakeObj(n, b"s" * n)])
         assert in_payload.wait(5)
-        second.start()
+        second = ad.submit_store_task([k], [FakeObj(n, b"s" * n)])
         time.sleep(0.2)
         go.set()
-        first.join(5)
-        second.join(5)
-        assert out == {"a": -1, "b": n}, out           # it wrote the object itself
+        done = _wait_stores(ad, [first, second])
+        assert not done[first].is_successful()
+        assert done[second].is_successful() and done[second].bytes_transferred() == n, \
+            "it wrote the object itself"
         dst = FakeObj(n)
         assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
+        assert ad.get_usage().total_bytes_used == n
         ad.close()
+
+
+def test_replacing_an_object_this_server_counted_does_not_count_it_twice():
+    dfs = FakeDfs()
+    ad, _ = make(dfs=dfs, verify_checksum=True)
+    n = 4096
+    k = key(16)
+    _store(ad, [k], [FakeObj(n, b"u" * n)])
+    path = next(iter(dfs.files))
+    del dfs.files[path][n:]                            # the trailer cut off
+    assert not _load(ad, [k], [FakeObj(n)]).test(0)
+    assert _store(ad, [k], [FakeObj(n, b"u" * n)]).bytes_transferred() == n
+    assert ad.get_usage().total_bytes_used == n, "replaced, not added"
+    assert _load(ad, [k], [FakeObj(n)]).test(0)
+    ad.delete([k])
+    assert ad.get_usage().total_bytes_used == 0
+
+    # Deleted by another server meanwhile: evicting it here gives the usage back.
+    _store(ad, [k], [FakeObj(n, b"u" * n)])
+    del dfs.files[next(p for p in dfs.files if "/.trash/" not in p)]
+    ad.delete([k])
+    assert ad.get_usage().total_bytes_used == 0
+    ad.close()
 
 
 def test_a_reaper_with_a_shorter_grace_period_waits_for_the_deleters():

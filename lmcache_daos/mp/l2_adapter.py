@@ -456,8 +456,12 @@ class DaosL2Adapter(L2AdapterInterface):
         # rewrites it instead of skipping "already there with the right
         # size", so an object that is wrong at rest gets repaired.
         self._suspect: set = set()
-        self._rewritten: set = set()
-        self._storing: Dict[Any, threading.Event] = {}
+        # Keys this server has announced as stored, with the payload size it
+        # announced: what the usage it reports upward is made of.
+        self._announced: Dict[Any, int] = {}
+        # Keys a store task of this server is writing now, each with the
+        # store tasks put off until it is done.
+        self._storing: Dict[Any, list] = {}
 
         if dfs_factory is None and config.rank_guard:
             # As in DaosConnector: rank_guard logs breaker transitions, zombie
@@ -562,7 +566,7 @@ class DaosL2Adapter(L2AdapterInterface):
             # Misses by design, not errors: bytes that arrived at full length
             # and failed the CRC, and objects with no (or a foreign) trailer.
             "load_checksum_mismatch": 0, "load_no_trailer": 0,
-            "store_rewritten": 0,
+            "store_rewritten": 0, "store_deferred": 0,
             # Deferred delete: renamed into the trash / removed from it by
             # this server (another server may reap what this one trashed).
             "trashed": 0, "reaped": 0,
@@ -764,29 +768,6 @@ class DaosL2Adapter(L2AdapterInterface):
         """Returns payload bytes written (>0), 0 if skipped (already present),
         -1 on error. Sizes reported upward are payload sizes throughout; the
         trailer is this module's business."""
-        key = item[0]
-        # One store of a key at a time in this server. An object has its final
-        # size before its payload is all there (always with the trailer, and
-        # without it whenever the last chunk lands first), so a second store
-        # that only looked at the size would report "already present" for an
-        # object the first may yet fail to finish and take away. It waits and
-        # then looks. Two *servers* storing one key can still do this to each
-        # other; the cost is a miss on a key one of them was told is stored.
-        while True:
-            with self._lock:
-                other = self._storing.get(key)
-                if other is None:
-                    mine = self._storing[key] = threading.Event()
-                    break
-            other.wait()
-        try:
-            return self._store_one_exclusive(item)
-        finally:
-            with self._lock:
-                del self._storing[key]
-            mine.set()
-
-    def _store_one_exclusive(self, item) -> int:
         key, obj = item
         path = self._path(key)
         try:
@@ -829,26 +810,65 @@ class DaosL2Adapter(L2AdapterInterface):
                 with self._lock:
                     self._suspect.discard(key)
                     self._stats["store_rewritten"] += 1
-                    if have == n + self._tail:
-                        # Repaired where it stood: the usage it was announced
-                        # with still stands, and _execute_store must not
-                        # announce it again. An object of another size was
-                        # *replaced* (bare payload, another layout, torn) and
-                        # is announced like any new one -- this server may
-                        # never have counted it at all.
-                        self._rewritten.add(key)
             return n
         except (DaosError, OSError, ValueError) as e:
             logger.warning("daos store failed %s: %s", path, e)
             self._note_error("store", e)
             return -1
 
+    def _claim_for_store(self, keys, objects, tid) -> bool:
+        """One store of a key at a time in this server. An object has its
+        final size before its payload is all there (always with the trailer,
+        and without it whenever the last chunk lands first), so a second store
+        that only looked at the size would report "already present" for an
+        object the first may yet fail to finish and take away.
+
+        The second is put off, not made to wait: a waiting store would sit on
+        a task thread or an I/O worker that loads of other keys need. It is
+        submitted again when the key is released, and looks then. Two
+        *servers* storing one key can still do this to each other; the cost
+        is a miss on a key one of them was told is stored."""
+        with self._lock:
+            for key in keys:
+                waiting = self._storing.get(key)
+                if waiting is not None:
+                    waiting.append((keys, objects, tid))
+                    self._stats["store_deferred"] += 1
+                    return False
+            for key in keys:
+                self._storing[key] = []
+        return True
+
+    def _release_after_store(self, keys) -> None:
+        with self._lock:
+            again = []
+            for key in keys:
+                again.extend(self._storing.pop(key, ()))
+        for task in again:
+            try:
+                self._tasks.submit(self._execute_store, *task)
+            except RuntimeError:             # shut down under us: fail the task
+                with self._lock:
+                    self._completed_store[task[2]] = L2StoreResult(False, 0)
+                self._finish()
+                self._store_efd.notify()
+
     def _execute_store(self, keys, objects, tid: L2TaskId) -> None:
+        if not self._claim_for_store(keys, objects, tid):
+            return                           # comes back through _release_after_store
+        try:
+            self._execute_store_claimed(keys, objects, tid)
+        finally:
+            self._release_after_store(keys)
+
+    def _execute_store_claimed(self, keys, objects, tid: L2TaskId) -> None:
         t0 = time.monotonic()
         success = True
         total = 0
         stored_keys: List[ObjectKey] = []
         sizes: List[int] = []
+        dropped_keys: List[ObjectKey] = []
+        dropped_sizes: List[int] = []
         try:
             results = self._map(self._store_one, list(zip(keys, objects)))
             for key, r in zip(keys, results):
@@ -859,15 +879,20 @@ class DaosL2Adapter(L2AdapterInterface):
                     self._stats["store_skipped"] += 1
                 else:
                     total += r
+                    # Bytes moved are not always new usage: a repair, or a
+                    # replacement of an object this server stored before,
+                    # is the key it already counts. Announce the difference
+                    # from what was announced, whatever is on disk.
                     with self._lock:
-                        in_place = key in self._rewritten
-                        self._rewritten.discard(key)
-                    if not in_place:
-                        # A repair of an object already there is bytes moved
-                        # but no new usage: announcing it again would count
-                        # the key twice against the capacity.
-                        stored_keys.append(key)
-                        sizes.append(r)
+                        before = self._announced.get(key)
+                        self._announced[key] = r
+                    if before == r:
+                        continue
+                    if before is not None:
+                        dropped_keys.append(key)
+                        dropped_sizes.append(before)
+                    stored_keys.append(key)
+                    sizes.append(r)
         except Exception as e:
             logger.exception("daos store task %d failed", tid)
             success = False
@@ -878,6 +903,8 @@ class DaosL2Adapter(L2AdapterInterface):
             self._stats["store_keys"] += len(keys)
             self._stats["store_bytes"] += total
             self._stats["store_seconds"] += time.monotonic() - t0
+        if dropped_keys:
+            self._notify_keys_deleted(dropped_keys, dropped_sizes)
         if stored_keys:
             self._note_ok()
             self._notify_keys_stored(stored_keys, sizes)
@@ -1081,12 +1108,20 @@ class DaosL2Adapter(L2AdapterInterface):
             path = self._path(key)
             try:
                 size = self._dfs.stat_size(path)
-                if size is None:
+                with self._lock:
+                    counted = self._announced.pop(key, None)
+                if size is None or not self._discard(path):
+                    if counted is not None:
+                        # Gone already -- another server's delete -- but still
+                        # in the usage this one reports. Give it back.
+                        deleted.append(key)
+                        sizes.append(counted)
                     continue
-                if self._discard(path):
-                    deleted.append(key)
-                    # payload size, as the store reported it
-                    sizes.append(size - self._tail if size > self._tail else size)
+                deleted.append(key)
+                # What this server announced for it; for an object it never
+                # announced, the payload size on disk.
+                sizes.append(counted if counted is not None
+                             else size - self._tail if size > self._tail else size)
             except (DaosError, OSError) as e:
                 logger.warning("daos delete failed %s: %s", path, e)
                 self._note_error("delete", e)
