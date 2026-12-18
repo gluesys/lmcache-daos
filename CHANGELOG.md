@@ -13,6 +13,27 @@ is doing real work.
 
 ### Added
 
+- SGLang HiCache dynamic L3 backend (`lmcache_daos/sglang_hicache.py`,
+  `DaosHiCacheStorage`) and offline unit tests (`tests/test_sglang_hicache.py`).
+  Loads into stock SGLang without upstream changes via
+  `--hicache-storage-backend dynamic` (`interface_v1: 1`) and has zero
+  dependency on `lmcache` (reuses `dfs_binding.py` only). Reads and writes
+  directly to SGLang's pinned `HostKVCache` pages on `page_first` /
+  `page_first_direct` (including multi-segment `MambaPoolHost` states), with
+  flat-page fallback for `layer_first`, deterministic per-model/layout
+  namespace directories, atomic `dfs_move` publish, byte-length verification,
+  and full `v2` multi-pool support (`batch_exists_v2` / `batch_get_v2` /
+  `batch_set_v2`). On RTX A6000 + 4-rank DAOS 2.8.0-6 (`Llama-3.1-8B-Instruct`
+  bf16), single-request cold restart reads hit 10.27 GB/s (`page_size=64`) and
+  12.96 GB/s (`page_size=256`); under 8-way concurrency over a 17.25 GB
+  working set with an 8 GB host buffer (`--hicache-host-memory-mode
+  buffer_only`), 16/16 requests complete in 2.55 s (p50 509 ms, p95 781 ms,
+  12.44 GB/s DAOS read) vs 3.17 s for tuned LMCache MP `skip_l1`. Hybrid
+  `Qwen3.8-27B-INT4` (KV + Mamba) restores both pools zero-copy at 9.02 GB/s
+  (16K TTFT 10.56 s -> 317 ms).
+- MP L2 adapter and server: LMCache 0.5.9 compatibility
+  (`lmcache.v1.common.logging` fallback and `coordinator_config` forwarding),
+  tested with both LMCache 0.5.7.post1 and SGLang 1.0.0 + LMCache 0.5.9.
 - MP L2 adapter: `get_memory_tags()` (STORAGE, REMOTE). LMCache 0.5.7 made it
   abstract on `L2AdapterInterface`, so without it the adapter could not be
   instantiated there; on older LMCache it raises `NotImplementedError` and is

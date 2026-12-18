@@ -35,7 +35,8 @@ vLLM·LMCache 상류를 고치지 않는다 — `plugin://` 스킴과 `remote_st
 | 모드 | 상태 | 무엇을 뜻하나 |
 |---|---|---|
 | in-process (`DaosConnector`) | **지원** | stock DAOS 클라이언트로 동작. 설정 형식과 온디스크 포맷(v1)을 유지한다 |
-| MP (`lmcache_daos.mp`) | **지원** | 위와 같음. 추가 빌드 없음 |
+| MP (`lmcache_daos.mp`) | **지원** | 위와 같음. 추가 빌드 없음 (vLLM·SGLang 1.0 MP 지원) |
+| SGLang HiCache (`lmcache_daos.sglang_hicache`) | **지원** | stock SGLang `--hicache-storage-backend dynamic` 직결. LMCache 불필요, 추가 빌드 없음 |
 | GDS (`DaosGdsBackend`) | ⚠️ **실험적(experimental)** | 아래 조건이 해소될 때까지 운영에 쓰지 말 것 |
 
 GDS 를 실험적으로 두는 이유는 성능이 아니라 **의존성과 검증 범위**다.
@@ -360,6 +361,43 @@ python -c "import lmcache.cuda_ops"                            # ImportError 가
 두 vLLM 인스턴스가 한 서버를 공유하는 예시는 `run_vllm_mp2_c5.sh` 다.
 설계·계약·측정 결과는 [`doc/MP-MODE-PLAN.md`](doc/MP-MODE-PLAN.md) 와
 [`deploy/README.md`](deploy/README.md) §11 에 있다.
+
+### SGLang HiCache (`dynamic` 백엔드)
+
+SGLang 1.0+ 에서 LMCache 프로세스 없이 HiCache L3 로 DAOS 를 직접 붙이는 경로다
+(`lmcache_daos/sglang_hicache.py`). `dfs_binding.py` 만 사용하며 SGLang 상류를 수정하지
+않는다.
+
+```bash
+export PYTHONHASHSEED=0
+python3 -m sglang.launch_server \
+    --model-path <model> --page-size 256 \
+    --enable-hierarchical-cache --hicache-size 8 \
+    --hicache-host-memory-mode buffer_only \
+    --hicache-write-policy write_through \
+    --hicache-mem-layout page_first_direct \
+    --hicache-storage-prefetch-policy wait_complete \
+    --hicache-storage-backend dynamic \
+    --hicache-storage-backend-extra-config '{
+        "backend_name": "daos",
+        "module_path": "lmcache_daos.sglang_hicache",
+        "class_name": "DaosHiCacheStorage",
+        "interface_v1": 1,
+        "pool": "<pool>",
+        "container": "<cont>",
+        "root": "/sgl-hicache",
+        "workers": 16
+    }'
+```
+
+- **워킹셋 > 호스트 DRAM 이면 `--hicache-host-memory-mode buffer_only` 를 권장한다.**
+  기본 `cache` 모드는 저장과 prefetch 가 호스트 L2 용량(prefetch 한도 0.5×)에 묶인다.
+- `page_first` / `page_first_direct` 에서는 SGLang pinned `HostKVCache` 페이지(하이브리드
+  모델의 `MambaPoolHost` 다중 세그먼트 포함)와 DAOS 사이에 중간 복사 없이 직접 I/O 한다.
+- `lmcache_daos.mp.server` 도 LMCache 0.5.9 + SGLang `--enable-lmcache` 로 동작하지만,
+  SGLang 1.0.0 과 LMCache 0.5.9 간 `grpcio`/`protobuf`/`opentelemetry`/`numpy` 의존성 충돌이
+  있고 동시 부하(`C=8`, 17.25 GB / 8 GB DRAM)에서도 HiCache `buffer_only` 가 더 빠르다
+  (wall 2.55 s 대 3.17 s, p95 781 ms 대 1161 ms, DAOS 읽기 12.44 GB/s).
 
 ### GDS 모드 (GPU-direct) — ⚠️ 실험적
 
