@@ -452,6 +452,34 @@ def test_replacing_an_object_this_server_counted_does_not_count_it_twice():
     assert ad3.get_usage().total_bytes_used == 0
     ad3.close()
 
+    # The other way round: an eviction of A while a batch holding A and a new
+    # B is being stored. The delete is not dropped; it runs after the batch.
+    ad4, dfs4 = make(delete_grace_s=30)
+    a_key, b_key = key(17), key(18)
+    _store(ad4, [a_key], [FakeObj(n, b"a" * n)])
+    in_b, go4 = threading.Event(), threading.Event()
+    real_w = dfs4.write_obj_from
+
+    def write4(h, offset, length, src):
+        if not in_b.is_set():                          # the only write: A is skipped
+            in_b.set()
+            go4.wait(5)
+        return real_w(h, offset, length, src)
+    dfs4.write_obj_from = write4
+    tid = ad4.submit_store_task([a_key, b_key], [FakeObj(n, b"a" * n), FakeObj(n, b"b" * n)])
+    assert in_b.wait(5)
+    ad4.delete([a_key])
+    assert ad4.report_status()["delete_deferred"] == 1
+    go4.set()
+    done = _wait_stores(ad4, [tid])
+    assert done[tid].is_successful() and done[tid].bytes_transferred() == n
+    end = time.time() + 5
+    while time.time() < end and ad4.get_usage().total_bytes_used != n:
+        time.sleep(0.01)
+    assert ad4.get_usage().total_bytes_used == n, "B's payload only"
+    assert not _lookup(ad4, [a_key], n).test(0) and _lookup(ad4, [b_key], n).test(0)
+    ad4.close()
+
     # Deleted by another server meanwhile: evicting it here gives the usage back.
     _store(ad, [k], [FakeObj(n, b"u" * n)])
     del dfs.files[next(p for p in dfs.files if "/.trash/" not in p)]

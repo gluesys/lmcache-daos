@@ -125,6 +125,9 @@ _TRAILER_LEN = _TRAILER.size
 # before acting on it, for the difference between the two clocks.
 _CLOCK_SKEW_S = 2.0
 
+# In a key's queue of put-off work, next to store tasks: a delete of that key.
+_DELETE = object()
+
 
 def _key_to_name(key: ObjectKey) -> str:
     model = key.model_name.replace("/", "_")
@@ -566,7 +569,7 @@ class DaosL2Adapter(L2AdapterInterface):
             # Misses by design, not errors: bytes that arrived at full length
             # and failed the CRC, and objects with no (or a foreign) trailer.
             "load_checksum_mismatch": 0, "load_no_trailer": 0,
-            "store_rewritten": 0, "store_deferred": 0,
+            "store_rewritten": 0, "store_deferred": 0, "delete_deferred": 0,
             # Deferred delete: renamed into the trash / removed from it by
             # this server (another server may reap what this one trashed).
             "trashed": 0, "reaped": 0,
@@ -844,7 +847,17 @@ class DaosL2Adapter(L2AdapterInterface):
             again = []
             for key in keys:
                 again.extend(self._storing.pop(key, ()))
+        late = [t[1] for t in again if t[0] is _DELETE]
+        if late:
+            # Deletes that found their key being stored. Before the stores
+            # that queued up behind them, as they came.
+            try:
+                self._tasks.submit(self.delete, late)
+            except RuntimeError:             # shut down under us: eviction is lost
+                pass
         for task in again:
+            if task[0] is _DELETE:
+                continue
             try:
                 self._tasks.submit(self._execute_store, *task)
             except RuntimeError:             # shut down under us: fail the task
@@ -1100,17 +1113,30 @@ class DaosL2Adapter(L2AdapterInterface):
     def delete(self, keys: List[ObjectKey]) -> None:
         """Remove unlocked keys. Runs synchronously (eviction is rare and the
         controller expects the accounting update to be visible on return)."""
-        # A key a store of this server is writing is skipped, as a locked one
-        # is; the rest are held against stores until the usage is settled.
-        # Otherwise a store could slip in between the object leaving its name
-        # and the usage record going: it would find the key still counted,
-        # announce nothing, and the delete would then take the count away
-        # from under the new object.
+        # Keys are held against stores until the usage is settled. Otherwise a
+        # store could slip in between the object leaving its name and the
+        # usage record going: it would find the key still counted, announce
+        # nothing, and the delete would then take the count away from under
+        # the new object.
+        #
+        # A key that a store task of this server holds -- which may only be
+        # in the same batch as the one being written -- is not dropped: the
+        # controller chose it for eviction and will not ask again soon. Its
+        # delete is left with the key and runs when the key is released,
+        # where the read lock is looked at afresh.
         with self._lock:
-            todo = [k for k in dict.fromkeys(keys)
-                    if self._locks.get(k, 0) == 0 and k not in self._storing]
-            for k in todo:
+            todo = []
+            for k in dict.fromkeys(keys):
+                if self._locks.get(k, 0) != 0:
+                    continue
+                waiting = self._storing.get(k)
+                if waiting is not None:
+                    if not any(t[0] is _DELETE for t in waiting):
+                        waiting.append((_DELETE, k))
+                        self._stats["delete_deferred"] += 1
+                    continue
                 self._storing[k] = []
+                todo.append(k)
         try:
             self._delete_claimed(todo)
         finally:
