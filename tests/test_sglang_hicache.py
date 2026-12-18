@@ -916,7 +916,7 @@ class TestDaosHiCacheStorage(unittest.TestCase):
                 return super().read_obj_into(h, offset, length, cbuf)
 
         dfs = BlockingReadDfs()
-        pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct")
+        pool = FakeHostPool(num_pages=6, page_size=4, layout="page_first_direct")
         page_bytes = pool.data[0].numel() * pool.data[0].element_size()
         cfg = _make_cfg(
             extra_config={
@@ -924,22 +924,27 @@ class TestDaosHiCacheStorage(unittest.TestCase):
                 "container": "c",
                 "root": "/hc",
                 "workers": 4,
-                "max_capacity_bytes": page_bytes * 4,
+                "max_capacity_bytes": page_bytes * 2,
+                "eviction_policy": "lru",
+                "eviction_low_water": 0.5,
                 "delete_grace_s": 10.0,
                 "scan_on_start": False,
             }
         )
         st = DaosHiCacheStorage(cfg, dfs=dfs)
+        st._evict_loop = lambda: None
         st.register_mem_pool_host(pool)
         torch.manual_seed(606)
         orig = torch.randn_like(pool.data[0])
         pool.data[0].copy_(orig)
+        pool.data[1:4].fill_(2.0)
         self.assertEqual(st.batch_set_v1(["c0"], torch.arange(0, 4, dtype=torch.int64)), [True])
+        self.assertEqual(st.batch_set_v1(["c_idle"], torch.arange(4, 8, dtype=torch.int64)), [True])
 
         read_res: List[List[bool]] = []
 
         def _reader() -> None:
-            read_res.append(st.batch_get_v1(["c0"], torch.arange(4, 8, dtype=torch.int64)))
+            read_res.append(st.batch_get_v1(["c0"], torch.arange(16, 20, dtype=torch.int64)))
 
         t_read = threading.Thread(target=_reader)
         t_read.start()
@@ -947,15 +952,28 @@ class TestDaosHiCacheStorage(unittest.TestCase):
 
         t_clear = threading.Thread(target=st.clear)
         t_clear.start()
-        # Wait until clear() has marked c0 as evicting while waiting on the in-flight read.
+        # Wait until clear() has cleared idle c_idle and reserved c0 while waiting on its read.
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline:
             with st._lock:
-                if "c0" in st._evicting:
-                    break
+                c0_reserved = "c0" in st._evicting
+            if c0_reserved and st.batch_exists(["c_idle"]) == 0:
+                break
             time.sleep(0.005)
         self.assertIn("c0", st._evicting)
+        self.assertEqual(st.batch_exists(["c_idle"]), 0)
         self.assertTrue(t_clear.is_alive())
+
+        # While clear() is blocked on c0's read, writing new keys past capacity
+        # and invoking evict_now() must still evict unrelated keys without stalling
+        # (capacity=2*P, low=1*P, total=3*P -> evicts c1 and c2 while skipping c0).
+        self.assertEqual(st.batch_set_v1(["c1"], torch.arange(8, 12, dtype=torch.int64)), [True])
+        self.assertEqual(st.batch_set_v1(["c2"], torch.arange(12, 16, dtype=torch.int64)), [True])
+        evicted = st.evict_now()
+        self.assertEqual(evicted, 2)
+        self.assertEqual(st.batch_exists(["c1"]), 0)
+        self.assertEqual(st.batch_exists(["c2"]), 0)
+        self.assertEqual(st.batch_exists(["c0"]), 1)
 
         release_read.set()
         t_read.join(timeout=5.0)
@@ -964,13 +982,13 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         self.assertFalse(t_clear.is_alive())
 
         self.assertEqual(read_res, [[True]])
-        self.assertTrue(torch.equal(pool.data[1], orig))
+        self.assertTrue(torch.equal(pool.data[4], orig))
+        self.assertEqual(st.batch_exists(["c0"]), 0)
         stats = st.report_stats()
         self.assertEqual(stats["tracked_objects"], 0)
         self.assertEqual(stats["tracked_bytes"], 0)
-        self.assertEqual(st.batch_exists(["c0"]), 0)
         trash_files = [p for p in dfs._files if p.startswith(f"{st._ns_dir}/.trash/")]
-        self.assertEqual(len(trash_files), 1)
+        self.assertEqual(len(trash_files), 4)
         st.close()
 
     def test_immediate_delete_blocks_concurrent_read_open_and_returns_miss(self):

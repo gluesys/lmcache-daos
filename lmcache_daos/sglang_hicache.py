@@ -828,7 +828,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                 failed: Set[str] = set()
                 while not self._closed and cap.total > cap.capacity:
                     with self._lock:
-                        skip = set(self._inflight.keys()) | failed
+                        skip = set(self._inflight.keys()) | set(self._evicting) | failed
                     victims = cap.victims(skip=skip)
                     if not victims:
                         break
@@ -837,7 +837,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                         if self._closed:
                             break
                         with self._lock:
-                            if name in self._inflight:
+                            if name in self._inflight or name in self._evicting:
                                 failed.add(name)
                                 continue
                             self._evicting.add(name)
@@ -1527,69 +1527,121 @@ class DaosHiCacheStorage(HiCacheStorage):
         )
         return all(res)
 
+    def _clear_reserved_entry(self, name: str, cap: Any) -> bool:
+        """Discard a key already reserved in ``self._evicting`` and release it."""
+        discarded: Optional[bool] = None
+        err: Optional[Exception] = None
+        try:
+            discarded = self._discard_entry(name)
+        except (DaosError, OSError) as e:
+            err = e
+        finally:
+            with self._lock:
+                if err is not None:
+                    logger.warning(
+                        "DaosHiCacheStorage clear(%s/%s) failed: %s",
+                        self._ns_dir,
+                        name,
+                        err,
+                    )
+                    self._stats["errors"] += 1
+                elif discarded is None:
+                    self._stats["errors"] += 1
+                else:
+                    self._tracked_sizes.pop(name, None)
+                    cap.discard(name)
+                    if self._scan_active:
+                        self._scan_touched.add(name)
+                self._evicting.discard(name)
+                self._key_cond.notify_all()
+        return bool(discarded)
+
     def clear(self) -> None:
         if not self._ns_ready or not self._enter_dfs_user():
             return
         removed = 0
         cap = self._cap_index
+        deferred_reserved: List[str] = []
+        deferred_unreserved: List[str] = []
         try:
-            with self._evict_lock:
-                try:
-                    names = list(self._dfs.iterdir(self._ns_dir))
-                    for name in names:
-                        if name.startswith("."):
-                            continue
-                        if cap is not None:
-                            with self._lock:
-                                if self._closed:
-                                    break
-                                self._evicting.add(name)
-                                while self._inflight.get(name, 0) > 0 and not self._closed:
-                                    self._key_cond.wait()
-                                if self._closed:
-                                    self._evicting.discard(name)
-                                    self._key_cond.notify_all()
-                                    break
-                            discarded: Optional[bool] = None
-                            err: Optional[Exception] = None
-                            try:
-                                discarded = self._discard_entry(name)
-                            except (DaosError, OSError) as e:
-                                err = e
-                            finally:
-                                with self._lock:
-                                    if err is not None:
-                                        logger.warning(
-                                            "DaosHiCacheStorage clear(%s/%s) failed: %s",
-                                            self._ns_dir,
-                                            name,
-                                            err,
-                                        )
-                                        self._stats["errors"] += 1
-                                    elif discarded is None:
-                                        self._stats["errors"] += 1
-                                    else:
-                                        self._tracked_sizes.pop(name, None)
-                                        cap.discard(name)
-                                        if self._scan_active:
-                                            self._scan_touched.add(name)
-                                        if discarded:
-                                            removed += 1
-                                    self._evicting.discard(name)
-                                    self._key_cond.notify_all()
+            names = list(self._dfs.iterdir(self._ns_dir))
+            if cap is None:
+                for name in names:
+                    if name.startswith("."):
+                        continue
+                    if self._dfs.remove(f"{self._ns_dir}/{name}"):
+                        removed += 1
+            else:
+                # Pass 1: immediately clear idle keys without holding _evict_lock,
+                # while reserving busy keys in _evicting so new I/O cannot enter them
+                # and background eviction can still proceed on other keys.
+                for name in names:
+                    if name.startswith("."):
+                        continue
+                    action = "clear"
+                    with self._lock:
+                        if self._closed:
+                            break
+                        if name in self._evicting:
+                            action = "defer_unreserved"
+                        elif self._inflight.get(name, 0) > 0:
+                            self._evicting.add(name)
+                            action = "defer_reserved"
                         else:
-                            if self._dfs.remove(f"{self._ns_dir}/{name}"):
-                                removed += 1
-                    logger.info(
-                        "DaosHiCacheStorage cleared %d objects in %s",
-                        removed,
-                        self._ns_dir,
-                    )
-                except Exception as e:
-                    logger.warning(
-                        "DaosHiCacheStorage clear(%s) failed: %s", self._ns_dir, e
-                    )
+                            self._evicting.add(name)
+                    if action == "defer_reserved":
+                        deferred_reserved.append(name)
+                    elif action == "defer_unreserved":
+                        deferred_unreserved.append(name)
+                    else:
+                        if self._clear_reserved_entry(name, cap):
+                            removed += 1
+
+                # Pass 2a: drain already-reserved keys once their active I/O completes.
+                while deferred_reserved:
+                    name = deferred_reserved.pop(0)
+                    with self._lock:
+                        while self._inflight.get(name, 0) > 0 and not self._closed:
+                            self._key_cond.wait()
+                        if self._closed:
+                            self._evicting.discard(name)
+                            self._key_cond.notify_all()
+                            break
+                    if self._clear_reserved_entry(name, cap):
+                        removed += 1
+
+                # Pass 2b: wait for keys that were already being evicted during pass 1.
+                for name in deferred_unreserved:
+                    with self._lock:
+                        while name in self._evicting and not self._closed:
+                            self._key_cond.wait()
+                        if self._closed:
+                            break
+                        self._evicting.add(name)
+                        while self._inflight.get(name, 0) > 0 and not self._closed:
+                            self._key_cond.wait()
+                        if self._closed:
+                            self._evicting.discard(name)
+                            self._key_cond.notify_all()
+                            break
+                    if self._clear_reserved_entry(name, cap):
+                        removed += 1
+
+            logger.info(
+                "DaosHiCacheStorage cleared %d objects in %s",
+                removed,
+                self._ns_dir,
+            )
+        except Exception as e:
+            logger.warning(
+                "DaosHiCacheStorage clear(%s) failed: %s", self._ns_dir, e
+            )
         finally:
+            if deferred_reserved:
+                with self._lock:
+                    for name in deferred_reserved:
+                        self._evicting.discard(name)
+                    self._key_cond.notify_all()
             self._exit_dfs_user()
 
     def report_stats(self) -> Dict[str, Any]:
