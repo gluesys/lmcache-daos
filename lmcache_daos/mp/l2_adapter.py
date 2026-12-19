@@ -573,6 +573,9 @@ class DaosL2Adapter(L2AdapterInterface):
             # and failed the CRC, and objects with no (or a foreign) trailer.
             "load_checksum_mismatch": 0, "load_no_trailer": 0,
             "store_rewritten": 0, "store_deferred": 0, "delete_deferred": 0,
+            # A store that failed part-way: what it left taken away, or (when
+            # even that failed) left in place and marked for a rewrite.
+            "store_failed_cleared": 0, "store_failed_left": 0,
             # Deferred delete: renamed into the trash / removed from it by
             # this server (another server may reap what this one trashed).
             "trashed": 0, "reaped": 0,
@@ -776,6 +779,7 @@ class DaosL2Adapter(L2AdapterInterface):
         trailer is this module's business."""
         key, obj = item
         path = self._path(key)
+        opened = False
         try:
             src, n = self._cbuf(obj)
             have = self._dfs.stat_size(path)
@@ -790,6 +794,7 @@ class DaosL2Adapter(L2AdapterInterface):
                 # reading it, so it goes the way a delete does.
                 self._discard(path)
             h = self._dfs.open_rdwr_create(path)
+            opened = True
             try:
                 wrote = n
                 if self._cksum:
@@ -810,7 +815,7 @@ class DaosL2Adapter(L2AdapterInterface):
                 self._dfs.close_obj(h)
             if wrote != n:
                 logger.warning("daos store short write %s: %d/%d", path, wrote, n)
-                self._discard(path)
+                self._clear_failed_store(key, path)
                 return -1
             if suspect:
                 with self._lock:
@@ -820,7 +825,42 @@ class DaosL2Adapter(L2AdapterInterface):
         except (DaosError, OSError, ValueError) as e:
             logger.warning("daos store failed %s: %s", path, e)
             self._note_error("store", e)
+            if opened:
+                self._clear_failed_store(key, path)
             return -1
+
+    def _clear_failed_store(self, key: ObjectKey, path: str) -> None:
+        """Take away what a store that failed part-way left behind.
+
+        A DFS write that fails -- ENOSPC is the usual one -- does not undo
+        the chunks that did land, and the one that sets the size may be
+        among them: the object then has its full length with zero-filled
+        chunks in it. Left there, the next store of the key takes it for
+        "already present", and a lookup on any server takes it for a hit; a
+        load returns the holes as KV data (with no checksum to catch it).
+
+        It goes the way a delete does, since another server may be reading
+        it. Should that fail too, a plain remove; should that fail, the key
+        is marked so that this server's next store rewrites it.
+        """
+        try:
+            self._discard(path)
+            with self._lock:
+                self._stats["store_failed_cleared"] += 1
+            return
+        except (DaosError, OSError) as e:
+            logger.warning("daos store cleanup move failed %s: %s", path, e)
+        try:
+            self._dfs.remove(path)
+            with self._lock:
+                self._stats["store_failed_cleared"] += 1
+            return
+        except (DaosError, OSError) as e:
+            logger.warning("daos store cleanup remove failed %s: %s", path, e)
+            self._note_error("store", e)
+        with self._lock:
+            self._suspect.add(key)
+            self._stats["store_failed_left"] += 1
 
     def _claim_for_store(self, keys, objects, tid) -> bool:
         """One store of a key at a time in this server. An object has its

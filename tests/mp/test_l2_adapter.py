@@ -383,6 +383,69 @@ def test_second_store_does_not_report_success_for_an_object_the_first_fails_on()
         ad.close()
 
 
+def _write_then_enospc(dfs):
+    """A DFS write that runs out of space part-way, as DAOS does it: the
+    chunk that sets the size lands, the ones before it do not, and the call
+    raises. What is left has the full length and a zero-filled hole."""
+    from lmcache_daos.dfs_binding import DaosError
+    real = dfs.write_obj_from
+
+    def write(h, offset, length, src):
+        if offset == 0 and length > 64:
+            half = length // 2
+            tail = ctypes.cast(ctypes.addressof(src) + half, ctypes.POINTER(ctypes.c_char))
+            real(h, half, length - half, tail)
+            raise DaosError("dfs_sys_write", 28)
+        return real(h, offset, length, src)
+    dfs.write_obj_from = write
+    return real
+
+
+def test_a_store_that_fails_part_way_leaves_nothing_a_lookup_could_hit():
+    for cksum in (False, True):
+        for grace in (0, 10):
+            dfs = FakeDfs()
+            ad, _ = make(dfs=dfs, verify_checksum=cksum, delete_grace_s=grace)
+            peer, _ = make(dfs=dfs, verify_checksum=cksum, delete_grace_s=grace)
+            n, k = 4096, key(21)
+            real = _write_then_enospc(dfs)
+            assert not _store(ad, [k], [FakeObj(n, b"s" * n)]).is_successful()
+            assert not _lookup(peer, [k], n).test(0), "another server: a miss"
+            assert not _lookup(ad, [k], n).test(0)
+            assert dfs.stat_size(ad._path(k)) is None, "nothing left under the key"
+            st = ad.report_status()
+            assert st.get("store_failed_cleared") == 1 and st.get("store_failed_left") == 0
+            dfs.write_obj_from = real                  # space again
+            res = _store(ad, [k], [FakeObj(n, b"s" * n)])
+            assert res.is_successful() and res.bytes_transferred() == n, \
+                "written, not skipped as already there"
+            dst = FakeObj(n)
+            assert _load(peer, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
+            ad.close()
+            peer.close()
+
+
+def test_a_failed_store_that_cannot_be_cleared_is_rewritten_next_time():
+    dfs = FakeDfs()
+    ad, _ = make(dfs=dfs, delete_grace_s=10)
+    n, k = 4096, key(22)
+    real = _write_then_enospc(dfs)
+    move, remove = dfs.move, dfs.remove
+
+    def refuse(*a):
+        raise OSError(28, "ENOSPC")
+    dfs.move = dfs.remove = refuse
+    assert not _store(ad, [k], [FakeObj(n, b"s" * n)]).is_successful()
+    assert dfs.stat_size(ad._path(k)) == n, "left in place, full length"
+    dfs.write_obj_from, dfs.move, dfs.remove = real, move, remove
+    res = _store(ad, [k], [FakeObj(n, b"s" * n)])
+    assert res.is_successful() and res.bytes_transferred() == n, "rewritten, not skipped"
+    assert ad.report_status().get("store_failed_left") == 1
+    dst = FakeObj(n)
+    assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
+    ad.close()
+
+
 def test_replacing_an_object_this_server_counted_does_not_count_it_twice():
     dfs = FakeDfs()
     ad, _ = make(dfs=dfs, verify_checksum=True)
