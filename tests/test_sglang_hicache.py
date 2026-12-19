@@ -13,7 +13,7 @@ import sys
 import threading
 import time
 import unittest
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 _REPO_ROOT = os.path.dirname(_TESTS_DIR)
@@ -45,7 +45,100 @@ from sglang.srt.mem_cache.hicache_storage import (  # noqa: E402
 from sglang.srt.mem_cache.storage import StorageBackendFactory  # noqa: E402
 
 from lmcache_daos.dfs_binding import DaosError  # noqa: E402
+from lmcache_daos.mp.guarded_kv import GuardedKV  # noqa: E402
+from lmcache_daos.rank_guard import (  # noqa: E402
+    CLOSED,
+    DEADLINE,
+    NOT_READY,
+    Breaker,
+    BucketPlacement,
+)
 from lmcache_daos.sglang_hicache import DaosHiCacheStorage  # noqa: E402
+
+
+class FakeGuardedStore:
+    """In-memory S1BucketStore stub for offline GuardedKV / rank_guard tests."""
+
+    def __init__(self, nbuckets: int = 64, *, punch_hold: bool = False) -> None:
+        self._lock = threading.Lock()
+        self._data: Dict[Tuple[bytes, bytes], bytes] = {}
+        self.nbuckets = nbuckets
+        self.placement = BucketPlacement(nbuckets, lambda b: b % 2)
+        self.breaker = Breaker(max_open_secs=60.0)
+        self.ready = threading.Event()
+        self.ready.set()
+        self.error: Optional[BaseException] = None
+        self.punch_hold = punch_hold
+        self.down = False
+        self.down_data_fetch = False
+        self.down_ranks: Set[int] = set()
+        self.seen: List[int] = []
+        self.parked: List[object] = []
+        self.punch_calls: int = 0
+        self.closed = False
+
+    def holding(self) -> bool:
+        return bool(
+            self.punch_hold
+            and any(self.breaker.state(r) != CLOSED for r in (0, 1))
+        )
+
+    def _is_rank_down(self, dkey: bytes) -> bool:
+        rank = self.placement.rank(self.placement.bucket(dkey))
+        return (
+            self.down
+            or rank in self.down_ranks
+            or self.breaker.state(rank) != CLOSED
+        )
+
+    def fetch(self, dkey: bytes, items, single: bool = False, on_reap=None):
+        if not self.ready.is_set():
+            return NOT_READY, None
+        with self._lock:
+            for _, buf, _ in items:
+                self.seen.append(ctypes.addressof(buf))
+            if self._is_rank_down(dkey) or (
+                self.down_data_fetch and any(ak == b"d" for ak, _, _ in items)
+            ):
+                self.parked.extend(buf for _, buf, _ in items)
+                return DEADLINE, None
+            got: List[int] = []
+            for akey, buf, n in items:
+                val = self._data.get((dkey, akey))
+                if val is None or len(val) > n:
+                    got.append(0)
+                else:
+                    ctypes.memmove(buf, val, len(val))
+                    got.append(len(val))
+            return 0, got
+
+    def update(self, dkey: bytes, items, single: bool = False) -> int:
+        if not self.ready.is_set():
+            return NOT_READY
+        with self._lock:
+            for _, buf, _ in items:
+                self.seen.append(ctypes.addressof(buf))
+            if self._is_rank_down(dkey):
+                self.parked.extend(buf for _, buf, _ in items)
+                return DEADLINE
+            for akey, buf, n in items:
+                self._data[(dkey, akey)] = ctypes.string_at(ctypes.addressof(buf), n)
+            return 0
+
+    def punch(self, dkey: bytes, akeys=None) -> int:
+        if not self.ready.is_set():
+            return NOT_READY
+        with self._lock:
+            self.punch_calls += 1
+            if self._is_rank_down(dkey):
+                return DEADLINE
+            for k in [k for k in self._data if k[0] == dkey]:
+                if akeys is None or k[1] in akeys:
+                    del self._data[k]
+            return 0
+
+    def close(self) -> None:
+        self.closed = True
 
 
 class FakeDfs:
@@ -1372,6 +1465,386 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         )
         self.assertIsNone(st_ro._cap_index)
         st_ro.close()
+
+    def test_rank_guard_multi_segment_and_v2_roundtrip_isolates_host_buffers(self):
+        store = FakeGuardedStore()
+        gkv = GuardedKV(store)
+        kv_pool = FakeHostPool(num_pages=6, page_size=4, layout="page_first", segs_per_page=2)
+        mamba_pool = FakeHostPool(num_pages=6, page_size=4, layout="page_first", segs_per_page=2)
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 4,
+                "rank_guard": True,
+                "max_capacity_bytes": 1 << 20,
+                "delete_grace_s": 10.0,
+                "scan_on_start": True,
+            }
+        )
+        st = DaosHiCacheStorage(cfg, dfs=gkv)
+        st._evict_loop = lambda: None
+        self.assertEqual(st._delete_grace_s, 0.0)
+        self.assertFalse(st._scan_on_start)
+        self.assertTrue(st.wait_for_scan(timeout=0.0))
+
+        st.register_mem_host_pool_v2(kv_pool, PoolName.KV)
+        st.register_mem_host_pool_v2(mamba_pool, PoolName.MAMBA)
+        st.on_host_pools_registered()
+
+        torch.manual_seed(111)
+        kv_orig = [torch.randn_like(kv_pool.data[i]) for i in range(2)]
+        mb_orig = [torch.randn_like(mamba_pool.data[i]) for i in range(2)]
+        for i in range(2):
+            kv_pool.data[i].copy_(kv_orig[i])
+            mamba_pool.data[i].copy_(mb_orig[i])
+
+        keys = ["rg_p0", "rg_p1"]
+        src_idx = torch.arange(0, 8, dtype=torch.int64)
+        dst_idx = torch.arange(8, 16, dtype=torch.int64)
+        transfers_set = [
+            PoolTransfer(name=PoolName.KV, keys=keys, host_indices=src_idx),
+            PoolTransfer(name=PoolName.MAMBA, keys=keys, host_indices=src_idx),
+        ]
+        res_set = st.batch_set_v2(transfers_set)
+        self.assertEqual(res_set, {"kv": [True, True], "mamba": [True, True]})
+
+        # Idempotent re-write hits stat_size skip path.
+        res_set2 = st.batch_set_v2(transfers_set)
+        self.assertEqual(res_set2, {"kv": [True, True], "mamba": [True, True]})
+        self.assertEqual(st.report_stats()["set_skipped"], 4)
+
+        ex = st.batch_exists_v2(
+            keys,
+            [PoolTransfer(name=PoolName.MAMBA, keys=keys, hit_policy=PoolHitPolicy.ALL_PAGES)],
+        )
+        self.assertEqual(ex.kv_hit_pages, 2)
+        self.assertEqual(ex.restorable_prefix_pages, [1, 2])
+
+        transfers_get = [
+            PoolTransfer(name=PoolName.KV, keys=keys, host_indices=dst_idx),
+            PoolTransfer(name=PoolName.MAMBA, keys=keys, host_indices=dst_idx),
+        ]
+        res_get = st.batch_get_v2(transfers_get)
+        self.assertEqual(res_get, {"kv": [True, True], "mamba": [True, True]})
+        for i in range(2):
+            self.assertTrue(torch.equal(kv_pool.data[2 + i], kv_orig[i]))
+            self.assertTrue(torch.equal(mamba_pool.data[2 + i], mb_orig[i]))
+
+        # Every buffer handed to FakeGuardedStore must be a private bounce buffer,
+        # never inside any host pool tensor address range.
+        pool_ranges = []
+        for pool in (kv_pool, mamba_pool):
+            for t in pool.data:
+                base = t.data_ptr()
+                pool_ranges.append((base, base + t.numel() * t.element_size()))
+        self.assertGreater(len(store.seen), 0)
+        for addr in store.seen:
+            for lo, hi in pool_ranges:
+                self.assertFalse(
+                    lo <= addr < hi,
+                    f"host pool buffer {hex(addr)} leaked directly to guarded store",
+                )
+
+        stats = st.report_stats()
+        self.assertTrue(stats["rank_guard"])
+        self.assertTrue(stats["guard_ready"])
+        self.assertEqual(stats["guard_dropped"], 0)
+        self.assertEqual(stats["errors"], 0)
+        st.close()
+
+    def test_rank_guard_dead_rank_misses_without_touching_host_and_recovers(self):
+        store = FakeGuardedStore()
+        gkv = GuardedKV(store)
+        pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first", segs_per_page=2)
+        page_bytes = pool.data[0].numel() * pool.data[0].element_size()
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 2,
+                "rank_guard": True,
+                "max_capacity_bytes": page_bytes * 4,
+            }
+        )
+        st = DaosHiCacheStorage(cfg, dfs=gkv)
+        st._evict_loop = lambda: None
+        st.register_mem_pool_host(pool)
+
+        torch.manual_seed(222)
+        orig = torch.randn_like(pool.data[0])
+        pool.data[0].copy_(orig)
+        self.assertEqual(
+            st.batch_set_v1(["k_ok"], torch.arange(0, 4, dtype=torch.int64)), [True]
+        )
+
+        # Outage: reads miss without overwriting destination sentinel bytes, and
+        # writes drop cleanly without polluting capacity tracking.
+        sentinel = torch.randn_like(pool.data[1])
+        sentinel.fill_(9.5)
+        pool.data[1].copy_(sentinel)
+        pool.data[2].fill_(3.25)
+        store.down = True
+        self.assertEqual(st.batch_exists(["k_ok"]), 0)
+        self.assertEqual(
+            st.batch_get_v1(["k_ok"], torch.arange(4, 8, dtype=torch.int64)), [False]
+        )
+        self.assertTrue(torch.equal(pool.data[1], sentinel))
+        self.assertEqual(
+            st.batch_set_v1(["k_drop"], torch.arange(8, 12, dtype=torch.int64)), [False]
+        )
+        stats = st.report_stats()
+        self.assertEqual(stats["guard_dropped"], 1)
+        self.assertEqual(stats["tracked_objects"], 1)
+        self.assertEqual(stats["errors"], 0)
+
+        # Mid-read deadline (stat succeeds, payload fetch times out): destination
+        # host page stays untouched and the zombie holds a private bounce buffer,
+        # never a host pool address (and does not return it to _bounce).
+        store.down = False
+        store.down_data_fetch = True
+        store.parked.clear()
+        idle_before = gkv._bounce.idle_bytes()
+        self.assertEqual(
+            st.batch_get_v1(["k_ok"], torch.arange(4, 8, dtype=torch.int64)), [False]
+        )
+        self.assertTrue(torch.equal(pool.data[1], sentinel))
+        self.assertEqual(len(store.parked), 1)
+        parked_addr = ctypes.addressof(store.parked[0])
+        for t in pool.data:
+            lo = t.data_ptr()
+            hi = lo + t.numel() * t.element_size()
+            self.assertFalse(lo <= parked_addr < hi)
+        self.assertLessEqual(gkv._bounce.idle_bytes(), idle_before)
+        store.down_data_fetch = False
+
+        # Store still connecting (not ready): clean miss & dropped write, no errors.
+        store.down = False
+        store.ready.clear()
+        self.assertEqual(st.batch_exists(["k_ok"]), 0)
+        self.assertEqual(
+            st.batch_set_v1(["k_nr"], torch.arange(8, 12, dtype=torch.int64)), [False]
+        )
+        self.assertFalse(st.report_stats()["guard_ready"])
+        self.assertEqual(st.report_stats()["guard_dropped"], 2)
+        self.assertEqual(st.report_stats()["errors"], 0)
+
+        # Recovery: previously committed k_ok hits with exact bytes; dropped keys stay absent.
+        store.ready.set()
+        self.assertEqual(st.batch_exists(["k_ok"]), 1)
+        self.assertEqual(st.batch_exists(["k_drop"]), 0)
+        self.assertEqual(
+            st.batch_get_v1(["k_ok"], torch.arange(4, 8, dtype=torch.int64)), [True]
+        )
+        self.assertTrue(torch.equal(pool.data[1], orig))
+        st.close()
+
+    def test_rank_guard_permanent_store_error_degrades_to_miss_and_counts_errors(self):
+        store = FakeGuardedStore()
+        gkv = GuardedKV(store)
+        pool = FakeHostPool(num_pages=2, page_size=4, layout="page_first_direct")
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 2,
+                "rank_guard": True,
+            }
+        )
+        st = DaosHiCacheStorage(cfg, dfs=gkv)
+        st.register_mem_pool_host(pool)
+
+        store.error = RuntimeError("oclass S1 unknown")
+        self.assertEqual(st.batch_exists(["k_err"]), 0)
+        self.assertEqual(
+            st.batch_get_v1(["k_err"], torch.arange(0, 4, dtype=torch.int64)), [False]
+        )
+        self.assertEqual(
+            st.batch_set_v1(["k_err"], torch.arange(0, 4, dtype=torch.int64)), [False]
+        )
+        stats = st.report_stats()
+        self.assertGreaterEqual(stats["errors"], 3)
+        self.assertEqual(stats["guard_error"], "oclass S1 unknown")
+        st.close()
+
+    def test_rank_guard_eviction_preserves_accounting_on_drop_and_respects_holding_and_breaker(
+        self,
+    ):
+        store = FakeGuardedStore(punch_hold=False)
+        gkv = GuardedKV(store)
+        pool = FakeHostPool(num_pages=6, page_size=4, layout="page_first_direct")
+        page_bytes = pool.data[0].numel() * pool.data[0].element_size()
+        cfg = _make_cfg(
+            extra_config={
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 2,
+                "rank_guard": True,
+                "max_capacity_bytes": page_bytes * 2,
+                "eviction_policy": "lru",
+                "eviction_low_water": 0.5,
+            }
+        )
+        st = DaosHiCacheStorage(cfg, dfs=gkv)
+        st._evict_loop = lambda: None
+        st.register_mem_pool_host(pool)
+
+        # Find deterministic keys mapping to rank 1 (oldest) and rank 0 (newer).
+        r1_keys: List[str] = []
+        r0_keys: List[str] = []
+        idx = 0
+        while len(r1_keys) < 2 or len(r0_keys) < 2:
+            cand = f"rk_{idx}"
+            idx += 1
+            dkey = GuardedKV._dkey(f"{st._ns_dir}/{cand}")
+            rank = store.placement.rank(store.placement.bucket(dkey))
+            if rank == 1 and len(r1_keys) < 2:
+                r1_keys.append(cand)
+            elif rank == 0 and len(r0_keys) < 2:
+                r0_keys.append(cand)
+
+        # Insert oldest on rank 1, then two keys on rank 0 (total=3*P > capacity=2*P).
+        for slot, k in enumerate((r1_keys[0], r0_keys[0], r0_keys[1])):
+            pool.data[slot].fill_(float(slot + 1))
+            self.assertEqual(
+                st.batch_set_v1(
+                    [k], torch.arange(slot * 4, (slot + 1) * 4, dtype=torch.int64)
+                ),
+                [True],
+            )
+        self.assertEqual(st.report_stats()["tracked_objects"], 3)
+
+        # A) If punch is Dropped (store.down while breaker still closed), eviction must
+        # NOT drop keys from accounting and must increment guard_dropped.
+        store.down = True
+        self.assertEqual(st.evict_now(), 0)
+        self.assertEqual(st.report_stats()["tracked_objects"], 3)
+        self.assertEqual(st.report_stats()["tracked_bytes"], page_bytes * 3)
+        self.assertGreaterEqual(st.report_stats()["guard_dropped"], 1)
+        store.down = False
+
+        # B) With punch_hold=True and rank 1 breaker open (holding() == True),
+        # evict_now() pauses immediately without punching anything.
+        store.punch_hold = True
+        for _ in range(store.breaker.threshold):
+            store.breaker.miss(1)
+        self.assertTrue(store.holding())
+        punches_before = store.punch_calls
+        dropped_before = st.report_stats()["guard_dropped"]
+        self.assertEqual(st.evict_now(), 0)
+        self.assertEqual(store.punch_calls, punches_before)
+        self.assertEqual(st.report_stats()["guard_dropped"], dropped_before)
+        self.assertEqual(st.report_stats()["tracked_objects"], 3)
+
+        # C) With punch_hold=False and rank 1 breaker still open, evict_now() skips
+        # rank-1's r1_keys[0] and evicts rank-0's r0_keys[0] + r0_keys[1] down to low=1*P.
+        store.punch_hold = False
+        evicted = st.evict_now()
+        self.assertEqual(evicted, 2)
+        self.assertEqual(st.report_stats()["tracked_objects"], 1)
+        self.assertEqual(st.batch_exists([r0_keys[0]]), 0)
+        self.assertEqual(st.batch_exists([r0_keys[1]]), 0)
+
+        # Recover rank 1: r1_keys[0] is still alive, and adding two more keys then
+        # evicts r1_keys[0] cleanly.
+        store.breaker.success(1)
+        self.assertEqual(st.batch_exists([r1_keys[0]]), 1)
+        for slot, k in enumerate((r1_keys[1], r0_keys[0]), start=3):
+            pool.data[slot].fill_(float(slot + 1))
+            self.assertEqual(
+                st.batch_set_v1(
+                    [k], torch.arange(slot * 4, (slot + 1) * 4, dtype=torch.int64)
+                ),
+                [True],
+            )
+        self.assertEqual(st.evict_now(), 2)
+        self.assertEqual(st.batch_exists([r1_keys[0]]), 0)
+        self.assertEqual(st.batch_exists([r1_keys[1]]), 0)
+        self.assertEqual(st.batch_exists([r0_keys[0]]), 1)
+        st.close()
+
+    def test_rank_guard_clear_bounded_and_unbounded_without_iterdir(self):
+        for cap_bytes in (0, 1 << 20):
+            store = FakeGuardedStore()
+            gkv = GuardedKV(store)
+            self.assertFalse(hasattr(gkv, "iterdir"))
+            pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct")
+            cfg = _make_cfg(
+                extra_config={
+                    "pool": "p",
+                    "container": "c",
+                    "root": "/hc",
+                    "workers": 2,
+                    "rank_guard": True,
+                    "max_capacity_bytes": cap_bytes,
+                }
+            )
+            st = DaosHiCacheStorage(cfg, dfs=gkv)
+            st._evict_loop = lambda: None
+            st.register_mem_pool_host(pool)
+
+            pool.data[0].fill_(1.0)
+            pool.data[1].fill_(2.0)
+            self.assertEqual(
+                st.batch_set_v1(["cl0", "cl1"], torch.arange(0, 8, dtype=torch.int64)),
+                [True, True],
+            )
+            self.assertEqual(st.report_stats()["tracked_objects"], 2)
+
+            # Dropped punches during outage must preserve tracking so a later clear retries.
+            store.down = True
+            st.clear()
+            self.assertEqual(st.report_stats()["tracked_objects"], 2)
+            self.assertEqual(st.report_stats()["guard_dropped"], 2)
+            self.assertEqual(st.report_stats()["errors"], 0)
+
+            # Once healthy, clear() punches both keys cleanly without calling iterdir().
+            store.down = False
+            st.clear()
+            self.assertEqual(st.report_stats()["tracked_objects"], 0)
+            self.assertEqual(st.batch_exists(["cl0", "cl1"]), 0)
+            st.close()
+
+    def test_rank_guard_config_validation(self):
+        dfs = FakeDfs()
+        for bad_extra in (
+            {"guard_buckets": 0},
+            {"guard_buckets": 1.5},
+            {"guard_buckets": True},
+            {"guard_deadline": 0.0},
+            {"guard_deadline": float("nan")},
+            {"guard_write_deadline": -1.0},
+            {"guard_min_bw": 0.0},
+            {"guard_max_open": -5.0},
+            {"guard_oclass": ""},
+            {"guard_oclass": 123},
+            {"guard_relocate_budget_gb": -1.0},
+            {"guard_space_poll": -0.1},
+            {"guard_admit_new_at": 1.0},
+            {"guard_admit_all_at": -0.1},
+            {"guard_bounce_max_gb": -1.0},
+        ):
+            extra = {"pool": "p", "container": "c", "root": "/hc"}
+            extra.update(bad_extra)
+            with self.assertRaises(ValueError):
+                DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=dfs)
+
+        with self.assertRaises(TypeError):
+            DaosHiCacheStorage(
+                _make_cfg(
+                    extra_config={
+                        "pool": "p",
+                        "container": "c",
+                        "root": "/hc",
+                        "rank_guard": True,
+                    }
+                ),
+                dfs=dfs,
+            )
 
     def test_dynamic_factory_class_load(self):
         cls = StorageBackendFactory._load_backend_class(

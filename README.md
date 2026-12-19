@@ -420,6 +420,15 @@ python3 -m sglang.launch_server \
   기동 시 기존 객체 회계)를 지정할 수 있다. MP 모드와 동일하게 `.trash` 지연 삭제를 쓰므로
   읽기 중 객체가 즉시 제거되지 않으며, 같은 네임스페이스를 공유하는 모든 작성자가 지연 삭제를
   유지해야 한다.
+- **rank_guard 장애 격리(선택)**: `rd_fac=0` / `self_heal:none` 비-POSIX 컨테이너에서는
+  `extra_config` 에 `"rank_guard": true` 를 켜면 DFS 대신 `GuardedKV` / `S1BucketStore` 경로
+  (요청별 데드라인·rank별 서킷 브레이커·프라이빗 바운스 버퍼)로 동작해, 서버 노드 중단 시
+  호스트 KV 풀 오염이나 워커 교착 없이 해당 rank 샤드만 miss 로 감쇄한다. 세부 튜닝 키는
+  MP 어댑터와 동일한 `guard_buckets`, `guard_deadline`, `guard_write_deadline`, `guard_min_bw`,
+  `guard_max_open`, `guard_oclass`, `guard_relocate`, `guard_relocate_budget_gb`,
+  `guard_space_poll`, `guard_admit_new_at`, `guard_admit_all_at`, `guard_punch_hold`,
+  `guard_bounce_max_gb` 를 지원한다(`rank_guard` 에서는 `delete_grace_s` 와 `scan_on_start` 가
+  적용되지 않는다).
 - `lmcache_daos.mp.server` 도 LMCache 0.5.9 + SGLang `--enable-lmcache` 로 동작하지만,
   SGLang 1.0.0 과 LMCache 0.5.9 간 `grpcio`/`protobuf`/`opentelemetry`/`numpy` 의존성 충돌이
   있고 동시 부하(`C=8`, 17.25 GB / 8 GB DRAM)에서도 HiCache `buffer_only` 가 더 빠르다

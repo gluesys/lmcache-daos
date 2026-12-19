@@ -23,7 +23,9 @@ Loaded by stock SGLang without upstream modifications via::
 Design notes:
 
 * Zero dependency on ``lmcache``: reuses only the pure ctypes DAOS layer
-  (:mod:`lmcache_daos.dfs_binding`).
+  (:mod:`lmcache_daos.dfs_binding`) and, when ``rank_guard`` is enabled, the
+  guarded S1 bucket object store (:mod:`lmcache_daos.rank_guard` /
+  :mod:`lmcache_daos.mp.guarded_kv`) for non-POSIX ``rd_fac=0`` pools.
 * Direct zero-copy I/O to SGLang's pinned HostKVCache pages when the host pool
   uses ``page_first`` or ``page_first_direct`` layout (via
   ``mem_pool_host.get_page_buffer_meta(host_indices)``). Falls back cleanly to
@@ -76,7 +78,8 @@ from sglang.srt.mem_cache.hicache_storage import (
 )
 
 from .dfs_binding import DaosError, DfsSys, warm_up_all_targets
-from .rank_guard import CapacityIndex, S3FifoIndex
+from .mp.guarded_kv import GuardedKV
+from .rank_guard import CLOSED, Breaker, CapacityIndex, S1BucketStore, S3FifoIndex
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.pool_host import HostKVCache
@@ -139,6 +142,36 @@ def _as_nonneg_int(val: Any, name: str, default: int) -> int:
         ) from e
     if out < 0:
         raise ValueError(f"DaosHiCacheStorage '{name}' must be >= 0")
+    return out
+
+
+def _as_pos_int(val: Any, name: str, default: int) -> int:
+    if val is None:
+        return default
+    if isinstance(val, (bool, float)):
+        raise ValueError(f"DaosHiCacheStorage '{name}' must be an integer")
+    try:
+        out = int(val)
+    except (TypeError, ValueError) as e:
+        raise ValueError(
+            f"DaosHiCacheStorage '{name}' must be an integer: {val!r}"
+        ) from e
+    if out <= 0:
+        raise ValueError(f"DaosHiCacheStorage '{name}' must be > 0")
+    return out
+
+
+def _as_pos_float(val: Any, name: str, default: float) -> float:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"DaosHiCacheStorage '{name}' must be a number, not bool")
+    try:
+        out = float(val)
+    except (TypeError, ValueError) as e:
+        raise ValueError(f"DaosHiCacheStorage '{name}' must be a number: {val!r}") from e
+    if not math.isfinite(out) or out <= 0.0:
+        raise ValueError(f"DaosHiCacheStorage '{name}' must be finite and > 0")
     return out
 
 
@@ -262,9 +295,139 @@ class DaosHiCacheStorage(HiCacheStorage):
             _cfg_value(merged, "scan_on_start", "SGLANG_DAOS_SCAN_ON_START", True),
             True,
         )
+        self._rank_guard: bool = _as_bool(
+            _cfg_value(merged, "rank_guard", "SGLANG_DAOS_RANK_GUARD", False), False
+        )
+        guard_buckets = _as_pos_int(
+            _cfg_value(merged, "guard_buckets", "SGLANG_DAOS_GUARD_BUCKETS", None),
+            "guard_buckets",
+            64,
+        )
+        guard_deadline = _as_pos_float(
+            _cfg_value(merged, "guard_deadline", "SGLANG_DAOS_GUARD_DEADLINE", None),
+            "guard_deadline",
+            0.5,
+        )
+        guard_write_deadline = _as_pos_float(
+            _cfg_value(
+                merged,
+                "guard_write_deadline",
+                "SGLANG_DAOS_GUARD_WRITE_DEADLINE",
+                None,
+            ),
+            "guard_write_deadline",
+            10.0,
+        )
+        guard_min_bw = _as_pos_float(
+            _cfg_value(merged, "guard_min_bw", "SGLANG_DAOS_GUARD_MIN_BW", None),
+            "guard_min_bw",
+            50e6,
+        )
+        guard_max_open = _as_pos_float(
+            _cfg_value(merged, "guard_max_open", "SGLANG_DAOS_GUARD_MAX_OPEN", None),
+            "guard_max_open",
+            60.0,
+        )
+        if "guard_oclass" in merged and merged["guard_oclass"] is not None:
+            raw_oclass = merged["guard_oclass"]
+        else:
+            raw_oclass = _cfg_value(
+                merged, "guard_oclass", "SGLANG_DAOS_GUARD_OCLASS", "S1"
+            )
+        if not isinstance(raw_oclass, str) or not raw_oclass.strip():
+            raise ValueError(
+                "DaosHiCacheStorage 'guard_oclass' must be a non-empty string"
+            )
+        guard_oclass = raw_oclass.strip()
+        guard_relocate = _as_bool(
+            _cfg_value(merged, "guard_relocate", "SGLANG_DAOS_GUARD_RELOCATE", False),
+            False,
+        )
+        raw_relocate_budget = _cfg_value(
+            merged,
+            "guard_relocate_budget_gb",
+            "SGLANG_DAOS_GUARD_RELOCATE_BUDGET_GB",
+            None,
+        )
+        guard_relocate_budget_gb: Optional[float] = (
+            _as_nonneg_float(raw_relocate_budget, "guard_relocate_budget_gb", 0.0)
+            if raw_relocate_budget is not None
+            else None
+        )
+        guard_space_poll = _as_nonneg_float(
+            _cfg_value(
+                merged, "guard_space_poll", "SGLANG_DAOS_GUARD_SPACE_POLL", None
+            ),
+            "guard_space_poll",
+            10.0,
+        )
+        guard_admit_new_at = _as_nonneg_float(
+            _cfg_value(
+                merged, "guard_admit_new_at", "SGLANG_DAOS_GUARD_ADMIT_NEW_AT", None
+            ),
+            "guard_admit_new_at",
+            0.15,
+        )
+        if guard_admit_new_at >= 1.0:
+            raise ValueError(
+                "DaosHiCacheStorage 'guard_admit_new_at' must be in [0, 1)"
+            )
+        guard_admit_all_at = _as_nonneg_float(
+            _cfg_value(
+                merged, "guard_admit_all_at", "SGLANG_DAOS_GUARD_ADMIT_ALL_AT", None
+            ),
+            "guard_admit_all_at",
+            0.05,
+        )
+        if guard_admit_all_at >= 1.0:
+            raise ValueError(
+                "DaosHiCacheStorage 'guard_admit_all_at' must be in [0, 1)"
+            )
+        guard_punch_hold = _as_bool(
+            _cfg_value(
+                merged, "guard_punch_hold", "SGLANG_DAOS_GUARD_PUNCH_HOLD", True
+            ),
+            True,
+        )
+        guard_bounce_max_gb = _as_nonneg_float(
+            _cfg_value(
+                merged,
+                "guard_bounce_max_gb",
+                "SGLANG_DAOS_GUARD_BOUNCE_MAX_GB",
+                None,
+            ),
+            "guard_bounce_max_gb",
+            4.0,
+        )
+        if self._rank_guard and dfs is not None:
+            if not (
+                callable(getattr(dfs, "write_segments", None))
+                and callable(getattr(dfs, "read_segments", None))
+            ):
+                raise TypeError(
+                    "DaosHiCacheStorage with rank_guard=True requires a "
+                    "GuardedKV-compatible backend providing write_segments() and "
+                    "read_segments()"
+                )
+        self._use_guarded_kv: bool = bool(
+            self._rank_guard or isinstance(dfs, GuardedKV)
+        )
+        self._is_writer: bool = bool(storage_config.is_storage_writer)
+        if self._use_guarded_kv:
+            if self._delete_grace_s > 0.0:
+                logger.warning(
+                    "DaosHiCacheStorage: delete_grace_s is not applied with rank_guard"
+                )
+                self._delete_grace_s = 0.0
+            if self._scan_on_start:
+                if self._max_capacity_bytes > 0 and self._is_writer:
+                    logger.warning(
+                        "DaosHiCacheStorage: scan_on_start is not applied with rank_guard"
+                    )
+                self._scan_on_start = False
+
         self._clock: Callable[[], float] = clock or time.time
 
-        self._is_writer: bool = bool(storage_config.is_storage_writer)
         self.registered_pools: Dict[str, Any] = {}
         self._pool_direct_io: Dict[str, bool] = {}
         self._pool_page_bytes: Dict[str, int] = {}
@@ -292,9 +455,10 @@ class DaosHiCacheStorage(HiCacheStorage):
             self._cap_index = idx_cls(
                 self._max_capacity_bytes, low_water=self._eviction_low_water
             )
-        else:
+        if self._cap_index is None or not self._scan_on_start:
             self._scan_done_event.set()
         self._tracked_sizes: Dict[str, int] = {}
+        self._known_keys: Set[str] = set()
         self._inflight: Dict[Tuple[int, str], int] = {}
         self._evicting: Set[Tuple[int, str]] = set()
         self._ns_gen: int = 0
@@ -325,6 +489,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             "evicted_bytes": 0,
             "evict_trashed": 0,
             "evict_reaped": 0,
+            "guard_dropped": 0,
             "scan_objects": 0,
             "scan_bytes": 0,
             "scan_done": self._cap_index is None or not self._scan_on_start,
@@ -337,11 +502,42 @@ class DaosHiCacheStorage(HiCacheStorage):
         self._backup_bandwidth: List[float] = []
 
         self._owns_dfs = dfs is None
-        self._dfs = (
-            dfs
-            if dfs is not None
-            else DfsSys(self._pool_name, self._cont_name, sys=self._sys_name)
-        )
+        if dfs is not None:
+            self._dfs = dfs
+        elif self._rank_guard:
+            rg_log = logging.getLogger("lmcache_daos.rank_guard")
+            if not rg_log.handlers and logger.handlers:
+                for h in logger.handlers:
+                    rg_log.addHandler(h)
+                rg_log.setLevel(logging.INFO)
+                rg_log.propagate = False
+            relocate_budget = (
+                int(guard_relocate_budget_gb * (1 << 30)) or None
+                if guard_relocate_budget_gb is not None
+                else (self._max_capacity_bytes // 4 or None)
+            )
+            store = S1BucketStore(
+                self._pool_name,
+                self._cont_name,
+                sys=self._sys_name,
+                nbuckets=guard_buckets,
+                deadline=guard_deadline,
+                write_deadline=guard_write_deadline,
+                min_bw=guard_min_bw,
+                oclass=guard_oclass,
+                relocate=guard_relocate,
+                relocate_budget=relocate_budget,
+                space_poll=guard_space_poll,
+                admit_new_at=guard_admit_new_at,
+                admit_all_at=guard_admit_all_at,
+                punch_hold=guard_punch_hold,
+                breaker=Breaker(max_open_secs=guard_max_open),
+            )
+            self._dfs = GuardedKV(
+                store, bounce_max_bytes=int(guard_bounce_max_gb * (1 << 30))
+            )
+        else:
+            self._dfs = DfsSys(self._pool_name, self._cont_name, sys=self._sys_name)
         self._ns_dir: str = self._root
         self._ns_dir_obj: Any = None
         self._trash_dir: str = ""
@@ -350,20 +546,21 @@ class DaosHiCacheStorage(HiCacheStorage):
 
         # Ensure root exists and warm up fabric connections before serving.
         self._dfs.mkdir_p(self._root)
-        if self._probe_chunks > 0 and self._owns_dfs:
+        if self._probe_chunks > 0 and self._owns_dfs and not self._use_guarded_kv:
             self._warm_up()
         atexit.register(self.close)
 
         logger.info(
             "DaosHiCacheStorage initialized: pool=%s cont=%s sys=%s root=%s "
-            "workers=%d writer=%s atomic_write=%s max_capacity_bytes=%d "
-            "eviction=%s delete_grace_s=%.1f",
+            "workers=%d writer=%s rank_guard=%s atomic_write=%s "
+            "max_capacity_bytes=%d eviction=%s delete_grace_s=%.1f",
             self._pool_name,
             self._cont_name,
             self._sys_name,
             self._root,
             self._workers,
             self._is_writer,
+            self._use_guarded_kv,
             self._atomic_write,
             self._max_capacity_bytes,
             self._eviction_policy if self._cap_index is not None else "none",
@@ -438,18 +635,20 @@ class DaosHiCacheStorage(HiCacheStorage):
             with self._lock:
                 self._ns_dir = ns_dir
                 self._ns_gen += 1
-                if switching and self._cap_index is not None:
-                    idx_cls = (
-                        CapacityIndex
-                        if self._eviction_policy == "lru"
-                        else S3FifoIndex
-                    )
-                    self._cap_index = idx_cls(
-                        self._max_capacity_bytes,
-                        low_water=self._eviction_low_water,
-                    )
-                    self._tracked_sizes.clear()
-                    self._scan_touched.clear()
+                if switching:
+                    self._known_keys.clear()
+                    if self._cap_index is not None:
+                        idx_cls = (
+                            CapacityIndex
+                            if self._eviction_policy == "lru"
+                            else S3FifoIndex
+                        )
+                        self._cap_index = idx_cls(
+                            self._max_capacity_bytes,
+                            low_water=self._eviction_low_water,
+                        )
+                        self._tracked_sizes.clear()
+                        self._scan_touched.clear()
                 self._key_cond.notify_all()
             if hasattr(self._dfs, "lookup") and hasattr(self._dfs, "move"):
                 try:
@@ -733,7 +932,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             if self._ns_gen != ns_gen:
                 return None
             ns_dir = self._ns_dir
-            if self._cap_index is not None:
+            if self._cap_index is not None or self._use_guarded_kv:
                 key = (ns_gen, name)
                 if key in self._evicting:
                     return None
@@ -750,7 +949,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             if self._ns_gen != ns_gen:
                 return None
             ns_dir = self._ns_dir
-            if self._cap_index is None:
+            if self._cap_index is None and not self._use_guarded_kv:
                 return ns_gen, ns_dir
             key = (ns_gen, name)
             while (
@@ -769,8 +968,10 @@ class DaosHiCacheStorage(HiCacheStorage):
         with self._lock:
             key = (ns_gen, name)
             cnt = self._inflight.get(key, 0)
-            if cnt <= 1:
-                self._inflight.pop(key, None)
+            if cnt == 0:
+                return
+            if cnt == 1:
+                del self._inflight[key]
                 self._key_cond.notify_all()
                 cap = self._cap_index
                 wake = (
@@ -786,8 +987,12 @@ class DaosHiCacheStorage(HiCacheStorage):
 
     def _record_read_hit(self, ns_gen: int, name: str, nbytes: int) -> None:
         with self._lock:
+            if self._ns_gen != ns_gen:
+                return
             cap = self._cap_index
-            if cap is None or self._ns_gen != ns_gen:
+            if cap is None:
+                if self._use_guarded_kv:
+                    self._known_keys.add(name)
                 return
             if name in self._tracked_sizes:
                 cap.touch(name)
@@ -801,11 +1006,15 @@ class DaosHiCacheStorage(HiCacheStorage):
     def _record_write_live(
         self, ns_gen: int, name: str, nbytes: int, *, skipped: bool
     ) -> None:
-        if nbytes <= 0:
-            return
         with self._lock:
+            if self._ns_gen != ns_gen:
+                return
             cap = self._cap_index
-            if cap is None or self._ns_gen != ns_gen:
+            if cap is None:
+                if self._use_guarded_kv:
+                    self._known_keys.add(name)
+                return
+            if nbytes <= 0:
                 return
             if skipped and self._tracked_sizes.get(name) == nbytes:
                 cap.touch(name)
@@ -817,13 +1026,55 @@ class DaosHiCacheStorage(HiCacheStorage):
             if self._scan_active:
                 self._scan_touched.add(name)
 
+    def _guarded_store(self) -> Any:
+        return getattr(self._dfs, "store", None) if self._use_guarded_kv else None
+
+    def _guarded_holding(self) -> bool:
+        store = self._guarded_store()
+        if store is None:
+            return False
+        ready = getattr(store, "ready", None)
+        if ready is not None and not ready.is_set():
+            return True
+        holding = getattr(store, "holding", None)
+        return bool(holding()) if callable(holding) else False
+
+    def _guarded_down_keys(self, ns_dir: str, names: Sequence[str]) -> Set[str]:
+        store = self._guarded_store()
+        if store is None:
+            return set()
+        breaker = getattr(store, "breaker", None)
+        placement = getattr(store, "placement", None)
+        if breaker is None or placement is None:
+            return set()
+        snap = breaker.snapshot()
+        down_ranks = {
+            r for r, info in snap.items() if info.get("state") != CLOSED
+        }
+        if not down_ranks:
+            return set()
+        dkey_fn = getattr(self._dfs, "_dkey", GuardedKV._dkey)
+        down: Set[str] = set()
+        for name in names:
+            dkey = dkey_fn(f"{ns_dir}/{name}")
+            if placement.rank(placement.bucket(dkey)) in down_ranks:
+                down.add(name)
+        return down
+
     def _discard_entry(self, name: str) -> Optional[bool]:
         """Remove ``name`` from the active namespace (via ``.trash`` when grace > 0).
 
-        Returns ``True`` if moved/removed, ``False`` if already absent
-        (``ENOENT``), or ``None`` if deferred delete is configured but trash
-        publish is unavailable. Raises on unexpected DAOS errors.
+        Returns ``True`` if moved/removed/punched, ``False`` if already absent
+        (``ENOENT``), or ``None`` if deferred delete is unavailable or a
+        ``rank_guard`` punch was dropped (entry may still be alive). Raises on
+        unexpected DAOS errors.
         """
+        if self._use_guarded_kv:
+            if self._dfs.remove(f"{self._ns_dir}/{name}"):
+                return True
+            with self._lock:
+                self._stats["guard_dropped"] += 1
+            return None
         if self._delete_grace_s > 0:
             dir_obj = self._get_ns_dir_obj() if hasattr(self._dfs, "move") else None
             trash_obj = self._get_trash_dir_obj()
@@ -856,28 +1107,44 @@ class DaosHiCacheStorage(HiCacheStorage):
         evicted_total = 0
         try:
             with self._evict_lock:
+                if self._guarded_holding():
+                    return 0
                 with self._lock:
                     cap = self._cap_index
                     ns_gen = self._ns_gen
+                    ns_dir = self._ns_dir
                 if cap is None:
                     return 0
                 failed: Set[str] = set()
                 while not self._closed and cap.total > cap.capacity:
+                    if self._guarded_holding():
+                        break
                     with self._lock:
+                        if self._ns_gen != ns_gen or self._cap_index is not cap:
+                            break
                         skip = (
                             {n for g, n in self._inflight if g == ns_gen}
                             | {n for g, n in self._evicting if g == ns_gen}
                             | failed
                         )
+                        tracked_names = (
+                            list(self._tracked_sizes.keys())
+                            if self._use_guarded_kv
+                            else ()
+                        )
+                    if tracked_names:
+                        skip |= self._guarded_down_keys(ns_dir, tracked_names)
                     victims = cap.victims(skip=skip)
                     if not victims:
                         break
                     progressed = 0
                     for name in victims:
-                        if self._closed:
+                        if self._closed or self._guarded_holding():
                             break
                         key = (ns_gen, name)
                         with self._lock:
+                            if self._ns_gen != ns_gen or self._cap_index is not cap:
+                                break
                             if key in self._inflight or key in self._evicting:
                                 failed.add(name)
                                 continue
@@ -886,7 +1153,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                         err: Optional[Exception] = None
                         try:
                             discarded = self._discard_entry(name)
-                        except (DaosError, OSError) as e:
+                        except (DaosError, OSError, ValueError, RuntimeError) as e:
                             err = e
                         finally:
                             with self._lock:
@@ -900,10 +1167,12 @@ class DaosHiCacheStorage(HiCacheStorage):
                                     self._stats["errors"] += 1
                                     failed.add(name)
                                 elif discarded is None:
-                                    self._stats["errors"] += 1
+                                    if not self._use_guarded_kv:
+                                        self._stats["errors"] += 1
                                     failed.add(name)
                                 else:
                                     sz = self._tracked_sizes.pop(name, 0)
+                                    self._known_keys.discard(name)
                                     cap.discard(name)
                                     if self._scan_active:
                                         self._scan_touched.add(name)
@@ -1079,7 +1348,7 @@ class DaosHiCacheStorage(HiCacheStorage):
         path = self._entry_path(key, pool_name)
         try:
             size = self._dfs.stat_size(path)
-        except (DaosError, OSError) as e:
+        except (DaosError, OSError, ValueError, RuntimeError) as e:
             logger.warning("daos stat failed %s: %s", path, e)
             with self._lock:
                 self._stats["errors"] += 1
@@ -1108,6 +1377,11 @@ class DaosHiCacheStorage(HiCacheStorage):
         ns_gen, ns_dir = ns_info
         path = f"{ns_dir}/{name}"
         try:
+            if self._use_guarded_kv:
+                if not self._dfs.read_segments(path, segments):
+                    return False, 0
+                self._record_read_hit(ns_gen, name, total_expected)
+                return True, total_expected
             h = self._dfs.open_rdonly(path)
             try:
                 off = 0
@@ -1132,7 +1406,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                 with self._lock:
                     self._stats["errors"] += 1
             return False, 0
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, RuntimeError) as e:
             logger.warning("daos read failed %s: %s", path, e)
             with self._lock:
                 self._stats["errors"] += 1
@@ -1156,9 +1430,11 @@ class DaosHiCacheStorage(HiCacheStorage):
     ) -> Tuple[bool, int]:
         """Atomically write (ptr, nbytes) memory segments to a DAOS object.
 
-        Always stages into a unique temporary object and publishes via
+        In DFS mode, stages into a unique temporary object and publishes via
         ``dfs_move`` so readers and concurrent writers never observe torn bytes
-        or delete a page already published by another writer.
+        or delete a page already published by another writer. In ``rank_guard``
+        mode, commits payload then length akeys through a private bounce buffer
+        so a timed-out DAOS RPC never touches caller memory.
 
         Returns ``(ok, bytes_written)``; ``bytes_written == 0`` means the
         object was already present with the exact size (idempotent skip).
@@ -1181,6 +1457,16 @@ class DaosHiCacheStorage(HiCacheStorage):
             if have == total:
                 self._record_write_live(ns_gen, name, total, skipped=True)
                 return True, 0
+
+            if self._use_guarded_kv:
+                if self._ns_gen != ns_gen:
+                    return False, 0
+                if not self._dfs.write_segments(final_path, segments):
+                    with self._lock:
+                        self._stats["guard_dropped"] += 1
+                    return False, 0
+                self._record_write_live(ns_gen, name, total, skipped=False)
+                return True, total
 
             dir_obj = self._get_ns_dir_obj() if hasattr(self._dfs, "move") else None
             if dir_obj is None or self._ns_gen != ns_gen:
@@ -1230,7 +1516,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             published = True
             self._record_write_live(ns_gen, name, total, skipped=False)
             return True, total
-        except (DaosError, OSError, ValueError) as e:
+        except (DaosError, OSError, ValueError, RuntimeError) as e:
             logger.warning("daos write failed %s: %s", final_path, e)
             with self._lock:
                 self._stats["errors"] += 1
@@ -1618,7 +1904,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                     return False
             try:
                 discarded = self._discard_entry(name)
-            except (DaosError, OSError) as e:
+            except (DaosError, OSError, ValueError, RuntimeError) as e:
                 err = e
             finally:
                 with self._lock:
@@ -1631,10 +1917,13 @@ class DaosHiCacheStorage(HiCacheStorage):
                         )
                         self._stats["errors"] += 1
                     elif discarded is None:
-                        self._stats["errors"] += 1
+                        if not self._use_guarded_kv:
+                            self._stats["errors"] += 1
                     elif self._ns_gen == ns_gen and self._cap_index is cap:
                         self._tracked_sizes.pop(name, None)
-                        cap.discard(name)
+                        self._known_keys.discard(name)
+                        if cap is not None:
+                            cap.discard(name)
                         if self._scan_active:
                             self._scan_touched.add(name)
                     self._evicting.discard(key)
@@ -1649,11 +1938,21 @@ class DaosHiCacheStorage(HiCacheStorage):
             ns_gen = self._ns_gen
             ns_dir = self._ns_dir
             cap = self._cap_index
+            names: Optional[List[str]] = (
+                (
+                    list(self._tracked_sizes.keys())
+                    if cap is not None
+                    else list(self._known_keys)
+                )
+                if self._use_guarded_kv
+                else None
+            )
         deferred_reserved: List[str] = []
         deferred_unreserved: List[str] = []
         try:
-            names = list(self._dfs.iterdir(ns_dir))
-            if cap is None:
+            if names is None:
+                names = list(self._dfs.iterdir(ns_dir))
+            if cap is None and not self._use_guarded_kv:
                 for name in names:
                     if name.startswith("."):
                         continue
@@ -1777,11 +2076,28 @@ class DaosHiCacheStorage(HiCacheStorage):
         with self._lock:
             st = dict(self._stats)
             st["by_pool"] = {k: dict(v) for k, v in self._stats["by_pool"].items()}
+            st["rank_guard"] = self._use_guarded_kv
             if self._cap_index is not None:
                 st["capacity_bytes"] = self._cap_index.capacity
                 st["tracked_bytes"] = self._cap_index.total
                 st["tracked_objects"] = len(self._cap_index)
                 st["eviction_policy"] = self._eviction_policy
+            elif self._use_guarded_kv:
+                st["tracked_objects"] = len(self._known_keys)
+        store = self._guarded_store()
+        if store is not None:
+            ready = getattr(store, "ready", None)
+            if ready is not None:
+                st["guard_ready"] = bool(ready.is_set())
+            err = getattr(store, "error", None)
+            if err is not None:
+                st["guard_error"] = str(err)
+            breaker = getattr(store, "breaker", None)
+            if breaker is not None and callable(getattr(breaker, "snapshot", None)):
+                st["guard_breaker"] = breaker.snapshot()
+            engine = getattr(store, "engine", None)
+            if engine is not None and callable(getattr(engine, "zombies", None)):
+                st["guard_zombies"] = engine.zombies()
         if st["get_seconds"] > 0:
             st["get_gbps"] = round(st["get_bytes"] / 1e9 / st["get_seconds"], 3)
         if st["set_seconds"] > 0:
