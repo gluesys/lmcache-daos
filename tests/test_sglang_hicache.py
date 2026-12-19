@@ -2042,26 +2042,48 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         st0 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
         st0._evict_loop = lambda: None
         st0.register_mem_pool_host(pool)
+        # Pick one key on rank 0 (live during Phase-1 failure) and one on rank 1.
+        rep_buckets_init = st0._guarded_rank_buckets()
+        self.assertEqual(len(rep_buckets_init), 2)
+        rank0 = store.placement.rank(rep_buckets_init[0])
+        rank1 = store.placement.rank(rep_buckets_init[1])
+        r0_pw_key = ""
+        r1_pw_key = ""
+        pidx = 0
+        while not r0_pw_key or not r1_pw_key:
+            cand = f"pw_{pidx}"
+            pidx += 1
+            dk = st0._guarded_entry_dkey(st0._ns_tag, st0._ns_epoch, cand)
+            r = store.placement.rank(store.placement.bucket(dk))
+            if r == rank0 and not r0_pw_key:
+                r0_pw_key = cand
+            elif r == rank1 and not r1_pw_key:
+                r1_pw_key = cand
+
         pool.data[0].fill_(1.25)
         pool.data[1].fill_(2.5)
         self.assertEqual(
-            st0.batch_set_v1(["pw0", "pw1"], torch.arange(0, 8, dtype=torch.int64)),
+            st0.batch_set_v1(
+                [r0_pw_key, r1_pw_key], torch.arange(0, 8, dtype=torch.int64)
+            ),
             [True, True],
         )
         old_dkeys = [
             st0._guarded_entry_dkey(st0._ns_tag, st0._ns_epoch, k)
-            for k in ("pw0", "pw1")
+            for k in (r0_pw_key, r1_pw_key)
         ]
         st0.close()
 
         # Restarted instance calls clear() while update_bucket succeeds on the first
         # representative bucket and returns DEADLINE on the second (Phase-1 partial write).
+        # Phase-1 ABORT must restore bucket 0 so that even while rank 1 stays down,
+        # a restarted instance confirms guard_epoch=0 and serves rank 0's live key.
         st1 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
         st1._evict_loop = lambda: None
         st1.register_mem_pool_host(pool)
         rep_buckets = st1._guarded_rank_buckets()
         self.assertEqual(len(rep_buckets), 2)
-        self.assertEqual(st1.batch_exists(["pw0", "pw1"]), 2)
+        self.assertEqual(st1.batch_exists([r0_pw_key, r1_pw_key]), 2)
 
         orig_update_bucket = store.update_bucket
         phase1_calls: List[int] = []
@@ -2075,17 +2097,32 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         store.update_bucket = _fail_second_bucket  # type: ignore[assignment]
         st1.clear()
         store.update_bucket = orig_update_bucket  # type: ignore[assignment]
-        self.assertEqual(phase1_calls, [rep_buckets[0], rep_buckets[1]])
+        # Bucket 0 prepared, bucket 1 failed with DEADLINE, bucket 0 aborted.
+        self.assertEqual(
+            phase1_calls, [rep_buckets[0], rep_buckets[1], rep_buckets[0]]
+        )
 
-        # Neither the calling instance nor a freshly restarted instance may activate
-        # the uncommitted epoch; both agree on guard_epoch=0 and hit existing keys.
+        # Keep rank 1 down across restart: because Phase 1 cleanly aborted bucket 0,
+        # the restarted instance must load guard_epoch=0 and hit rank 0's live key.
+        store.down_ranks.add(rank1)
+        st2_down = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
+        st2_down._evict_loop = lambda: None
+        st2_down.register_mem_pool_host(pool)
+        self.assertTrue(st2_down._ns_epoch_loaded)
+        self.assertEqual(st2_down.report_stats()["guard_epoch"], 0)
+        self.assertEqual(st2_down.batch_exists([r0_pw_key]), 1)
+        st2_down.close()
+        store.down_ranks.discard(rank1)
+
+        # With both ranks healthy, caller and restarted instance both agree on
+        # guard_epoch=0 and hit both existing keys.
         st2 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
         st2._evict_loop = lambda: None
         st2.register_mem_pool_host(pool)
         self.assertEqual(st1.report_stats()["guard_epoch"], 0)
         self.assertEqual(st2.report_stats()["guard_epoch"], 0)
-        self.assertEqual(st1.batch_exists(["pw0", "pw1"]), 2)
-        self.assertEqual(st2.batch_exists(["pw0", "pw1"]), 2)
+        self.assertEqual(st1.batch_exists([r0_pw_key, r1_pw_key]), 2)
+        self.assertEqual(st2.batch_exists([r0_pw_key, r1_pw_key]), 2)
         self.assertFalse(st2.report_stats()["guard_reclaim_pending"])
         for dk in old_dkeys:
             self.assertTrue(store.has_dkey(dk))
@@ -2111,15 +2148,13 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         committed_ep = st1.report_stats()["guard_epoch"]
         self.assertGreater(committed_ep, 0)
         self.assertTrue(st1.report_stats()["guard_epoch_repair_pending"])
-        self.assertEqual(st1.batch_exists(["pw0", "pw1"]), 0)
+        self.assertEqual(st1.batch_exists([r0_pw_key, r1_pw_key]), 0)
 
         # Write a new page on rank 1 at committed_ep before any repair occurs, then
         # cut off rank 0 (the ONLY rank holding committed_ep): a restarted instance
         # sees prepared > committed on rank 1 with rank 0 unreachable, so it must hold
         # I/O instead of locking onto stale epoch 0, and hit the new page once rank 0
         # recovers.
-        rank0 = store.placement.rank(rep_buckets[0])
-        rank1 = store.placement.rank(rep_buckets[1])
         r1_key = ""
         kidx = 0
         while not r1_key:

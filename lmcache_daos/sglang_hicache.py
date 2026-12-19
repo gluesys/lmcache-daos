@@ -810,12 +810,22 @@ class DaosHiCacheStorage(HiCacheStorage):
                         self._stats["guard_dropped"] += 1
                     return None, False
                 # Phase 1: PREPARE on all rank replicas (committed stays base_committed).
+                # If any rank fails before Phase 2 starts, no commit RPC was ever sent,
+                # so abort already-prepared replicas back to (base_committed, base_committed)
+                # so surviving ranks stay readable while the failed rank remains down.
                 prep_data = _EPOCH_RECORD_STRUCT.pack(base_committed, next_epoch)
+                prepared_buckets: List[int] = []
                 for b in buckets:
                     if not put_bytes(epoch_path, prep_data, bucket=b):
                         with self._lock:
                             self._stats["guard_dropped"] += 1
+                        abort_data = _EPOCH_RECORD_STRUCT.pack(
+                            base_committed, base_committed
+                        )
+                        for pb in prepared_buckets:
+                            put_bytes(epoch_path, abort_data, bucket=pb)
                         return None, False
+                    prepared_buckets.append(b)
                 # Phase 2: COMMIT on all rank replicas.
                 commit_data = _EPOCH_RECORD_STRUCT.pack(next_epoch, next_epoch)
                 committed_any = False
