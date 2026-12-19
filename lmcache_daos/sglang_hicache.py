@@ -97,7 +97,11 @@ _GUARDED_DKEY_MAGIC = b"SGH1"
 _GUARDED_DKEY_LEN = 48  # 4B magic + 12B ns_tag + 8B epoch + 24B name_hash
 _EPOCH_COMMIT_STRUCT = struct.Struct("<Q")  # committed_epoch
 _EPOCH_COMMIT_LEN = _EPOCH_COMMIT_STRUCT.size
-_EPOCH_PREP_STRUCT = struct.Struct("<QQ")  # (prepared_epoch, attempt_id)
+# (prepared_epoch, attempt_id, floor_epoch): floor_epoch carries forward the
+# highest committed or un-aborted epoch seen before this prepare so a later
+# Phase-1 ABORT on a lagging replica can never mask an earlier un-repaired
+# commit on another rank.
+_EPOCH_PREP_STRUCT = struct.Struct("<QQQ")
 _EPOCH_PREP_LEN = _EPOCH_PREP_STRUCT.size
 _EPOCH_ABORT_MARKER = b"A"
 
@@ -703,26 +707,30 @@ class DaosHiCacheStorage(HiCacheStorage):
 
     def _read_guarded_epoch_state(
         self, epoch_path: str, *, require_all: bool = False
-    ) -> Tuple[bool, int, int, bool]:
+    ) -> Tuple[bool, int, int, bool, int]:
         """Read 2-phase epoch state across rank replicas.
 
         Committed epochs live at ``epoch_path`` (8B), Phase-1 prepares live at
-        ``<epoch_path>.prep`` (16B: ``(prepared_epoch, attempt_id)``), and
-        Phase-1 aborts write an immutable per-attempt tombstone at
-        ``<epoch_path>.abort.<epoch>.<attempt_id>``. Separating these records
-        ensures neither a delayed PREPARE nor a delayed ABORT can overwrite a
-        newer committed epoch from another instance.
+        ``<epoch_path>.prep`` (24B: ``(prepared_epoch, attempt_id,
+        floor_epoch)``), and Phase-1 aborts write an immutable per-attempt
+        tombstone at ``<epoch_path>.abort.<epoch>.<attempt_id>``. Separating
+        these records ensures neither a delayed PREPARE nor a delayed ABORT can
+        overwrite a newer committed epoch from another instance, while
+        ``floor_epoch`` preserves any higher committed or un-aborted attempt
+        across subsequent prepares so an abort on a lagging replica cannot mask
+        an un-repaired commit on an unreachable rank.
 
-        Returns ``(ok, committed_epoch, max_prepared, needs_repair)``. When
-        ``require_all`` is False (startup/sync), ``ok`` is True once at least
-        one rank answers and no answering replica holds an un-aborted
-        ``prepared > committed`` while another replica is unreachable. When
-        ``require_all`` is True (``clear()``), every rank replica must answer.
+        Returns ``(ok, committed_epoch, max_prepared, needs_repair,
+        floor_epoch)``. When ``require_all`` is False (startup/sync), ``ok`` is
+        True once at least one rank answers and no answering replica holds an
+        un-aborted ``prepared > committed`` or ``floor_epoch > committed``
+        while another replica is unreachable. When ``require_all`` is True
+        (``clear()``), every rank replica must answer.
         """
         store = self._guarded_store()
         ready = getattr(store, "ready", None) if store is not None else None
         if ready is not None and not ready.is_set():
-            return False, 0, 0, False
+            return False, 0, 0, False, 0
         prep_path = self._guarded_prep_path(epoch_path)
         try:
             get_bytes = getattr(self._dfs, "get_bytes", None)
@@ -735,6 +743,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                 answered = 0
                 max_c = 0
                 max_p = 0
+                max_floor = 0
                 min_c: Optional[int] = None
                 preps: List[Tuple[int, int, int]] = []
                 for b in buckets:
@@ -747,29 +756,28 @@ class DaosHiCacheStorage(HiCacheStorage):
                     answered += 1
                     c = 0 if raw_c is None else _EPOCH_COMMIT_STRUCT.unpack(raw_c)[0]
                     if raw_p is None:
-                        p, aid = 0, 0
+                        p, aid, floor = 0, 0, 0
                     else:
-                        p, aid = _EPOCH_PREP_STRUCT.unpack(raw_p)
+                        p, aid, floor = _EPOCH_PREP_STRUCT.unpack(raw_p)
                     if c > max_c:
                         max_c = c
                     if p > max_p:
                         max_p = p
                     if c > max_p:
                         max_p = c
+                    if floor > max_floor:
+                        max_floor = floor
                     min_c = c if min_c is None else min(min_c, c)
                     if p > 0:
                         preps.append((b, p, aid))
                 if require_all:
                     if answered != len(buckets):
-                        return False, 0, 0, False
+                        return False, 0, 0, False, 0
                 elif answered == 0:
-                    return False, 0, 0, False
-                elif answered < len(buckets) and max_p > max_c:
-                    # An answering replica holds a Phase-1 PREPARE for a higher
-                    # epoch while another replica is unreachable. Accept max_c
-                    # only if every such prepared attempt carries an immutable
-                    # Phase-1 ABORT tombstone on at least one answering replica;
-                    # otherwise hold I/O until commit status can be confirmed.
+                    return False, 0, 0, False, 0
+
+                unresolved = max_floor if max_floor > max_c else 0
+                if (require_all or answered < len(buckets)) and max_p > max_c:
                     by_attempt: Dict[Tuple[int, int], List[int]] = {}
                     for b, p, aid in preps:
                         if p > max_c:
@@ -782,8 +790,16 @@ class DaosHiCacheStorage(HiCacheStorage):
                             if ok_ab and raw_ab == _EPOCH_ABORT_MARKER:
                                 aborted = True
                                 break
-                        if not aborted:
-                            return False, 0, 0, False
+                        if not aborted and p > unresolved:
+                            unresolved = p
+
+                if not require_all and answered < len(buckets) and unresolved > max_c:
+                    # An answering replica holds an un-aborted PREPARE (or a
+                    # carried-forward floor_epoch from an earlier un-repaired
+                    # commit/prepare) above max_c while another replica is
+                    # unreachable: hold I/O until commit status can be confirmed.
+                    return False, 0, 0, False, 0
+
                 needs_repair = bool(
                     max_c > 0
                     and (
@@ -791,42 +807,43 @@ class DaosHiCacheStorage(HiCacheStorage):
                         or (min_c is not None and min_c < max_c)
                     )
                 )
-                return True, max_c, max_p, needs_repair
+                return True, max_c, max_p, needs_repair, max(max_c, unresolved)
             if callable(get_bytes):
                 ok, raw = get_bytes(epoch_path, _EPOCH_COMMIT_LEN)
                 if not ok:
-                    return False, 0, 0, False
+                    return False, 0, 0, False, 0
                 if raw is None:
-                    return True, 0, 0, False
+                    return True, 0, 0, False, 0
                 c = _EPOCH_COMMIT_STRUCT.unpack(raw)[0]
-                return True, c, c, False
+                return True, c, c, False, c
             size = self._dfs.stat_size(epoch_path)
             if size is None or size != _EPOCH_COMMIT_LEN:
-                return True, 0, 0, False
+                return True, 0, 0, False, 0
             buf = ctypes.create_string_buffer(_EPOCH_COMMIT_LEN)
             if not self._dfs.read_segments(
                 epoch_path, [(ctypes.addressof(buf), _EPOCH_COMMIT_LEN)]
             ):
-                return False, 0, 0, False
+                return False, 0, 0, False, 0
             c = _EPOCH_COMMIT_STRUCT.unpack(buf.raw)[0]
-            return True, c, c, False
+            return True, c, c, False, c
         except (DaosError, OSError, ValueError, RuntimeError) as e:
             logger.warning("daos epoch read failed %s: %s", epoch_path, e)
             with self._lock:
                 self._stats["errors"] += 1
-            return False, 0, 0, False
+            return False, 0, 0, False, 0
 
     def _commit_guarded_epoch(
-        self, epoch_path: str, next_epoch: int
+        self, epoch_path: str, next_epoch: int, *, floor_epoch: int = 0
     ) -> Tuple[Optional[int], bool]:
         """Persist ``next_epoch`` using 2-phase prepare -> commit across ranks.
 
-        Phase 1 writes ``(next_epoch, attempt_id)`` to ``<epoch_path>.prep``
-        only (never touching ``epoch_path``). If any rank fails in Phase 1, an
-        immutable per-attempt abort tombstone is written to already-prepared
-        buckets so surviving ranks remain usable while the failed rank stays
-        down, without ever overwriting a newer epoch committed concurrently by
-        another instance.
+        Phase 1 writes ``(next_epoch, attempt_id, floor_epoch)`` to
+        ``<epoch_path>.prep`` only (never touching ``epoch_path``). If any rank
+        fails in Phase 1, an immutable per-attempt abort tombstone is written
+        to already-prepared buckets so surviving ranks remain usable while the
+        failed rank stays down, without ever overwriting a newer epoch
+        committed concurrently by another instance or erasing ``floor_epoch``
+        for any earlier un-repaired commit/prepare.
 
         Phase 2 writes ``next_epoch`` to ``epoch_path`` only after every rank
         confirmed Phase 1. If at least one rank commits in Phase 2, the epoch
@@ -851,7 +868,9 @@ class DaosHiCacheStorage(HiCacheStorage):
                         self._stats["guard_dropped"] += 1
                     return None, False
                 attempt_id = (uuid.uuid4().int & ((1 << 64) - 1)) or 1
-                prep_data = _EPOCH_PREP_STRUCT.pack(next_epoch, attempt_id)
+                prep_data = _EPOCH_PREP_STRUCT.pack(
+                    next_epoch, attempt_id, floor_epoch
+                )
                 prepared_buckets: List[int] = []
                 for b in buckets:
                     if not put_bytes(prep_path, prep_data, bucket=b):
@@ -997,8 +1016,8 @@ class DaosHiCacheStorage(HiCacheStorage):
                     ns_base = self._ns_base
                 if not epoch_path:
                     return False
-                ok, epoch, _prep, needs_repair = self._read_guarded_epoch_state(
-                    epoch_path
+                ok, epoch, _prep, needs_repair, _floor = (
+                    self._read_guarded_epoch_state(epoch_path)
                 )
                 if not ok:
                     return False
@@ -1059,7 +1078,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             needs_repair = False
             if self._use_guarded_kv:
                 epoch_path = self._guarded_epoch_path(ns)
-                epoch_loaded, epoch, _prep, needs_repair = (
+                epoch_loaded, epoch, _prep, needs_repair, _floor = (
                     self._read_guarded_epoch_state(epoch_path)
                 )
             ns_dir = (
@@ -2614,17 +2633,18 @@ class DaosHiCacheStorage(HiCacheStorage):
                 with self._lock:
                     self._stats["guard_dropped"] += 1
                 return False
-            ok, persisted_c, persisted_p, _ = self._read_guarded_epoch_state(
-                epoch_path, require_all=True
+            ok, persisted_c, persisted_p, _, floor_epoch = (
+                self._read_guarded_epoch_state(epoch_path, require_all=True)
             )
             if not ok:
                 with self._lock:
                     self._stats["guard_dropped"] += 1
                 return False
             base_c = max(cur_epoch, persisted_c)
+            prep_floor = max(base_c, floor_epoch)
             next_epoch = max(base_c, persisted_p) + 1
             committed_epoch, repair_needed = self._commit_guarded_epoch(
-                epoch_path, next_epoch
+                epoch_path, next_epoch, floor_epoch=prep_floor
             )
             if committed_epoch is None:
                 return False

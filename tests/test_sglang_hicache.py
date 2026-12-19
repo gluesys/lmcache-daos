@@ -2246,7 +2246,7 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         prep_path = st1._guarded_prep_path(st1._ns_epoch_path)
         for b in rep_buckets:
             ok_c, raw_c = inspector.get_bytes(st1._ns_epoch_path, 8, bucket=b)
-            ok_p, raw_p = inspector.get_bytes(prep_path, 16, bucket=b)
+            ok_p, raw_p = inspector.get_bytes(prep_path, 24, bucket=b)
             self.assertTrue(ok_c and ok_p)
             self.assertIsNotNone(raw_c)
             self.assertIsNotNone(raw_p)
@@ -2335,7 +2335,7 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         race_inspector = GuardedKV(store_race)
         for b in race_buckets:
             ok_c, raw_c = race_inspector.get_bytes(st_b._ns_epoch_path, 8, bucket=b)
-            ok_p, raw_p = race_inspector.get_bytes(race_prep_path, 16, bucket=b)
+            ok_p, raw_p = race_inspector.get_bytes(race_prep_path, 24, bucket=b)
             self.assertTrue(ok_c and ok_p)
             assert raw_c is not None and raw_p is not None
             self.assertEqual(
@@ -2356,6 +2356,153 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         st_c.close()
         st_b.close()
         st_a.close()
+
+        # Subsequent aborted PREPARE on a lagging replica must NOT erase the
+        # clue of an un-repaired earlier commit on another rank:
+        # fail bucket 0's epoch-1 COMMIT (bucket 1 commits epoch 1), store
+        # epoch-1 pages, then run a second clear() whose epoch-2 PREPARE fails
+        # on bucket 1 and aborts on bucket 0. Restarting with rank 1 blocked
+        # must hold I/O (never locking onto epoch 0), and once rank 1 recovers
+        # it must adopt guard_epoch == 1, repair bucket 0, and hit epoch-1 pages.
+        store_lag = FakeGuardedStore(punch_hold=False)
+        st_lag = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_lag)
+        )
+        st_lag._evict_loop = lambda: None
+        st_lag.register_mem_pool_host(pool)
+        lag_buckets = st_lag._guarded_rank_buckets()
+        self.assertEqual(len(lag_buckets), 2)
+        lag_r0 = store_lag.placement.rank(lag_buckets[0])
+        lag_r1 = store_lag.placement.rank(lag_buckets[1])
+        lag_prep_path = st_lag._guarded_prep_path(st_lag._ns_epoch_path)
+        lag_commit_dkey = GuardedKV._dkey(st_lag._ns_epoch_path)
+        lag_prep_dkey = GuardedKV._dkey(lag_prep_path)
+        orig_lag_update = store_lag.update_bucket
+        lag_deadlines: List[Tuple[int, str, int]] = []
+
+        def _fail_ep1_b0_commit_and_ep2_b1_prep(
+            b: int, dkey: bytes, items, single=False
+        ) -> int:
+            payload = b""
+            for akey, buf, n in items:
+                if akey == b"d":
+                    payload = ctypes.string_at(ctypes.addressof(buf), n)
+                    break
+            if (
+                b == lag_buckets[0]
+                and dkey == lag_commit_dkey
+                and len(payload) == 8
+                and int.from_bytes(payload, "little") == 1
+            ):
+                lag_deadlines.append((b, "commit", 1))
+                return DEADLINE
+            if (
+                b == lag_buckets[1]
+                and dkey == lag_prep_dkey
+                and len(payload) == 24
+                and int.from_bytes(payload[:8], "little") == 2
+            ):
+                lag_deadlines.append((b, "prep", 2))
+                return DEADLINE
+            return orig_lag_update(b, dkey, items, single=single)
+
+        store_lag.update_bucket = _fail_ep1_b0_commit_and_ep2_b1_prep  # type: ignore[assignment]
+        st_lag.clear()
+        self.assertEqual(st_lag.report_stats()["guard_epoch"], 1)
+        self.assertTrue(st_lag.report_stats()["guard_epoch_repair_pending"])
+
+        ep1_r0_key = ""
+        ep1_r1_key = ""
+        lidx = 0
+        while not ep1_r0_key or not ep1_r1_key:
+            cand = f"lag_ep1_{lidx}"
+            lidx += 1
+            dk = st_lag._guarded_entry_dkey(st_lag._ns_tag, 1, cand)
+            r = store_lag.placement.rank(store_lag.placement.bucket(dk))
+            if r == lag_r0 and not ep1_r0_key:
+                ep1_r0_key = cand
+            elif r == lag_r1 and not ep1_r1_key:
+                ep1_r1_key = cand
+        pool.data[0].fill_(3.25)
+        pool.data[1].fill_(4.75)
+        self.assertEqual(
+            st_lag.batch_set_v1(
+                [ep1_r0_key, ep1_r1_key], torch.arange(0, 8, dtype=torch.int64)
+            ),
+            [True, True],
+        )
+
+        # Restarted instance (empty _known_keys, so epoch-1 pages stay live
+        # until epoch 2 actually commits) calls clear() while bucket 0's epoch-1
+        # commit repair is still failing and bucket 1's epoch-2 PREPARE returns
+        # DEADLINE: bucket 0 prepares with floor_epoch=1 and records epoch-2
+        # ABORT tombstone without erasing the clue of committed epoch 1.
+        st_lag.close()
+        st_lag2 = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_lag)
+        )
+        st_lag2._evict_loop = lambda: None
+        st_lag2.register_mem_pool_host(pool)
+        self.assertEqual(st_lag2.report_stats()["guard_epoch"], 1)
+        st_lag2.clear()
+        store_lag.update_bucket = orig_lag_update  # type: ignore[assignment]
+        self.assertIn((lag_buckets[0], "commit", 1), lag_deadlines)
+        self.assertIn((lag_buckets[1], "prep", 2), lag_deadlines)
+        self.assertEqual(st_lag2.report_stats()["guard_epoch"], 1)
+
+        lag_inspector = GuardedKV(store_lag)
+        ok_c0, raw_c0 = lag_inspector.get_bytes(
+            st_lag2._ns_epoch_path, 8, bucket=lag_buckets[0]
+        )
+        ok_p0, raw_p0 = lag_inspector.get_bytes(
+            lag_prep_path, 24, bucket=lag_buckets[0]
+        )
+        self.assertTrue(ok_c0 and ok_p0)
+        self.assertIsNone(raw_c0)
+        assert raw_p0 is not None
+        self.assertEqual(int.from_bytes(raw_p0[:8], "little"), 2)
+        self.assertEqual(int.from_bytes(raw_p0[16:24], "little"), 1)
+
+        # Block rank 1 and restart: bucket 0's floor_epoch=1 > committed=0 must
+        # keep the restarted instance from adopting stale epoch 0.
+        store_lag.down_ranks.add(lag_r1)
+        st_lag_restart = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_lag)
+        )
+        st_lag_restart._evict_loop = lambda: None
+        st_lag_restart.register_mem_pool_host(pool)
+        self.assertFalse(st_lag_restart._ns_epoch_loaded)
+        self.assertEqual(
+            st_lag_restart.batch_set_v1(
+                ["stale_lag_w"], torch.arange(8, 12, dtype=torch.int64)
+            ),
+            [False],
+        )
+        self.assertEqual(st_lag_restart.batch_exists([ep1_r0_key]), 0)
+
+        # Once rank 1 recovers, the restarted instance syncs to guard_epoch == 1,
+        # repairs bucket 0, and hits both epoch-1 pages.
+        store_lag.down_ranks.discard(lag_r1)
+        self.assertEqual(st_lag_restart.batch_exists([ep1_r0_key, ep1_r1_key]), 2)
+        self.assertTrue(st_lag_restart._ns_epoch_loaded)
+        self.assertEqual(st_lag_restart.report_stats()["guard_epoch"], 1)
+        self.assertFalse(st_lag_restart.report_stats()["guard_epoch_repair_pending"])
+        st_lag_restart.close()
+
+        # After bucket 0 is repaired to committed=1, a later rank-1 outage can
+        # serve rank 0 at guard_epoch == 1 immediately (floor_epoch=1 <= 1 and
+        # epoch 2 was aborted).
+        store_lag.down_ranks.add(lag_r1)
+        st_lag_repaired = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_lag)
+        )
+        st_lag_repaired._evict_loop = lambda: None
+        st_lag_repaired.register_mem_pool_host(pool)
+        self.assertTrue(st_lag_repaired._ns_epoch_loaded)
+        self.assertEqual(st_lag_repaired.report_stats()["guard_epoch"], 1)
+        self.assertEqual(st_lag_repaired.batch_exists([ep1_r0_key]), 1)
+        st_lag_repaired.close()
+        st_lag2.close()
 
     def test_rank_guard_config_validation(self):
         dfs = FakeDfs()
