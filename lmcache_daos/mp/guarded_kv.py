@@ -36,7 +36,7 @@ from __future__ import annotations
 import ctypes
 import mmap
 import threading
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from .. import serde_v3
 from ..rank_guard import Dropped, GuardedObj, S1BucketStore
@@ -150,6 +150,79 @@ class GuardedKV:
         ctypes.memmove(dest, bounce, length)
         self._bounce.put(bounce)
         return length
+
+    def write_segments(
+        self, path: str, segments: Sequence[Tuple[int, int]]
+    ) -> bool:
+        """Gather ``(ptr, nbytes)`` segments into a private bounce buffer and
+        commit atomically (payload akey then length akey).
+
+        Returns ``True`` on commit, ``False`` if the put was dropped. Caller
+        memory is never handed directly to DAOS.
+        """
+        total = 0
+        for ptr, n in segments:
+            if n < 0:
+                raise ValueError(f"negative segment length: {n}")
+            if n > 0 and ptr == 0:
+                raise ValueError("null segment pointer")
+            total += n
+        dkey = self._dkey(path)
+        size = (ctypes.c_char * 8).from_buffer_copy(total.to_bytes(8, "little"))
+        if total > 0:
+            copy = self._bounce.get(total)
+            base_addr = ctypes.addressof(copy)
+            off = 0
+            for ptr, n in segments:
+                if n == 0:
+                    continue
+                ctypes.memmove(base_addr + off, ptr, n)
+                off += n
+            try:
+                self._obj.update(dkey, [(AKEY_DATA, copy, total)])
+            except Dropped:
+                return False             # copy may still be read by a zombie
+            self._bounce.put(copy)
+        try:
+            self._obj.update(dkey, [(AKEY_LEN, size, 8)], single=True)
+        except Dropped:
+            return False
+        return True
+
+    def read_segments(
+        self, path: str, segments: Sequence[Tuple[int, int]]
+    ) -> bool:
+        """Fetch a committed object via a private bounce buffer and scatter
+        into ``(ptr, nbytes)`` destination segments.
+
+        Returns ``True`` on an exact-size hit, ``False`` on miss, size
+        mismatch, or deadline (leaving destination segments untouched).
+        """
+        total = 0
+        for ptr, n in segments:
+            if n < 0:
+                raise ValueError(f"negative segment length: {n}")
+            if n > 0 and ptr == 0:
+                raise ValueError("null segment pointer")
+            total += n
+        have = self.stat_size(path)
+        if have != total:
+            return False
+        if total == 0:
+            return True
+        bounce = self._bounce.get(total)
+        (got,) = self._obj.fetch(self._dkey(path), [(AKEY_DATA, bounce, total)])
+        if got != total:
+            return False                 # bounce may still be written by a zombie
+        base_addr = ctypes.addressof(bounce)
+        off = 0
+        for ptr, n in segments:
+            if n == 0:
+                continue
+            ctypes.memmove(ptr, base_addr + off, n)
+            off += n
+        self._bounce.put(bounce)
+        return True
 
     def remove(self, path: str) -> bool:
         try:

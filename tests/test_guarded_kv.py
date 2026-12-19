@@ -174,9 +174,52 @@ def bounce_reuse():
        n == 0 and kv._bounce.idle_bytes() == 0)
 
 
+def multi_segment_scatter_gather():
+    """Multi-segment write_segments/read_segments keep host buffers off DAOS."""
+    st = DictStore()
+    kv = GuardedKV(st)
+    s0 = ctypes.create_string_buffer(b"A" * 40, 40)
+    s1 = ctypes.create_string_buffer(b"B" * 24, 24)
+    d0 = ctypes.create_string_buffer(b"0" * 40, 40)
+    d1 = ctypes.create_string_buffer(b"1" * 24, 24)
+    src_segs = [(ctypes.addressof(s0), 40), (ctypes.addressof(s1), 24)]
+    dst_segs = [(ctypes.addressof(d0), 40), (ctypes.addressof(d1), 24)]
+    ck("segs: write_segments commits combined length",
+       kv.write_segments("/ms", src_segs) and kv.stat_size("/ms") == 64)
+    ck("segs: read_segments scatters exact bytes",
+       kv.read_segments("/ms", dst_segs) and d0.raw == b"A" * 40 and d1.raw == b"B" * 24)
+    host_addrs = {ctypes.addressof(b) for b in (s0, s1, d0, d1)}
+    ck("segs: no caller segment buffer reached DAOS",
+       not (host_addrs & set(st.seen)))
+    ck("segs: bounce buffer returned to pool", kv._bounce.idle_bytes() == 64)
+
+    # Dead rank during payload fetch leaves destination segments untouched.
+    have = kv.stat_size("/ms")
+    orig_stat = kv.stat_size
+    kv.stat_size = lambda p: have
+    st.down = True
+    d0_before = ctypes.create_string_buffer(b"X" * 40, 40)
+    d1_before = ctypes.create_string_buffer(b"Y" * 24, 24)
+    ok = kv.read_segments(
+        "/ms", [(ctypes.addressof(d0_before), 40), (ctypes.addressof(d1_before), 24)]
+    )
+    kv.stat_size = orig_stat
+    ck("segs: dead-rank read misses without touching caller segments",
+       (not ok) and d0_before.raw == b"X" * 40 and d1_before.raw == b"Y" * 24
+       and kv._bounce.idle_bytes() == 0)
+
+    # Dead rank during write drops cleanly and returns False.
+    ck("segs: dead-rank write_segments returns False",
+       kv.write_segments("/ms2", src_segs) is False)
+    st.down = False
+    ck("segs: empty 0-byte segments commit and read back cleanly",
+       kv.write_segments("/empty", [(0, 0)]) and kv.stat_size("/empty") == 0
+       and kv.read_segments("/empty", [(0, 0)]))
+
+
 def main():
     for t in (roundtrip, uncommitted_is_absent, l1_buffers_never_reach_daos, dead_rank,
-              bounce_reuse):
+              bounce_reuse, multi_segment_scatter_gather):
         print(t.__name__)
         t()
     print("FAIL" if fails else "OK", "(%d failed)" % fails)
