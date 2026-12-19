@@ -1239,12 +1239,18 @@ class S3FifoIndex:
                     self._g.popitem(last=False)
 
     def _pick(self, need: int, skip, only) -> List[bytes]:
-        ok = (lambda k: k not in skip and (only is None or only(k)))
+        picked = set()
+        ok = (
+            lambda k: k not in skip
+            and k not in picked
+            and (only is None or only(k))
+        )
         out = []
         for k, n in list(self._o.items()):
             if need <= 0:
                 return out
             if ok(k):
+                picked.add(k)
                 out.append(k)
                 need -= n
 
@@ -1258,6 +1264,7 @@ class S3FifoIndex:
                     self._sbytes -= v[0]
                     self._m[k] = [v[0], 0]
                 elif ok(k):
+                    picked.add(k)
                     out.append(k)
                     need -= v[0]
 
@@ -1270,6 +1277,7 @@ class S3FifoIndex:
                     v[1] -= 1
                     self._m.move_to_end(k)
                 elif ok(k):
+                    picked.add(k)
                     out.append(k)
                     need -= v[0]
         order = (from_s, from_m) if self._sbytes > self.small * self.total else (from_m, from_s)

@@ -886,6 +886,20 @@ def s3fifo_startup_keys_first_and_only():
     ck("s3fifo: a pick drops nothing until discard", len(c) == 4 and c.total == 400)
 
 
+def s3fifo_pick_no_duplicates():
+    c = G.S3FifoIndex(150, low_water=0.2)        # need = total - 30
+    c.add(b"hot", 100)
+    c.touch(b"hot")                              # promotes to M on S scan
+    c.add(b"cold", 100)                          # 200 > 150, need = 170
+    # Give hot extra hits in M after promotion by touching once more
+    c.victims()                                  # first call promotes hot -> M
+    c.touch(b"hot")
+    c.touch(b"hot")                              # hot now has hits=2 in M
+    v = c.victims()
+    ck("s3fifo: multi-pass pick never returns duplicate victims",
+       len(v) == len(set(v)) and set(v) == {b"cold", b"hot"}, "(%r)" % (v,))
+
+
 def space_buckets_under():
     br = G.Breaker()
     m = G.SpaceMonitor({0: (0, 0), 1: (1, 0), 2: (0, 0)},
@@ -915,7 +929,8 @@ def main():
               space_fraction_and_monitor, capacity_index_oldest,
               punch_hold_while_a_rank_is_down, punch_hold_drops_a_rewritten_key,
               admission_by_free_share, s3fifo_one_time_keys_leave_first,
-              s3fifo_startup_keys_first_and_only, space_buckets_under):
+              s3fifo_startup_keys_first_and_only, s3fifo_pick_no_duplicates,
+              space_buckets_under):
         print(t.__name__)
         t()
     print("FAIL" if fails else "OK", "(%d failed)" % fails)
