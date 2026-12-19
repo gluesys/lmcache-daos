@@ -85,7 +85,9 @@ def key(w, i):
 def payload(seed):
     # No zero bytes anywhere, so a zero-filled chunk cannot pass for data.
     one = bytes(random.Random(seed).choices(range(1, 256), k=1 << 16))
-    return bytearray(one * (SIZE >> 16))
+    data = bytearray((one * (SIZE // len(one) + 1))[:SIZE])
+    assert len(data) == SIZE, (len(data), SIZE)
+    return data
 
 
 def adapter():
