@@ -190,6 +190,8 @@ def _load() -> None:
 
     # int dfs_sys_write(dfs_sys_t *, dfs_obj_t *, const void *buf, daos_off_t off,
     #                   daos_size_t *size, daos_event_t *ev);
+    _dfs.dfs_get_chunk_size.restype = ctypes.c_int
+    _dfs.dfs_get_chunk_size.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulonglong)]
     _dfs.dfs_sys_write.restype = ctypes.c_int
     _dfs.dfs_sys_write.argtypes = [
         ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulonglong,
@@ -426,6 +428,15 @@ class DfsSys:
     #    straight into the caller's destination buffer with no intermediate copy) -
     def open_rdonly(self, path: str) -> ctypes.c_void_p:
         return self._open(path, DFS_RDONLY, create=False)
+
+    def chunk_size(self, obj: ctypes.c_void_p) -> int:
+        """The DAOS chunk size of an open file: what one array dkey holds.
+        Read from the open handle's attributes; no RPC."""
+        size = ctypes.c_ulonglong(0)
+        rc = _dfs.dfs_get_chunk_size(obj, ctypes.byref(size))
+        if rc != 0:
+            raise DaosError("dfs_get_chunk_size", rc)
+        return size.value
 
     def close_obj(self, obj: ctypes.c_void_p) -> None:
         _dfs.dfs_sys_close(obj)

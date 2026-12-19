@@ -21,8 +21,11 @@ Design choices (see doc/MP-MODE-PLAN.md):
 * One DFS object per (key): raw payload bytes only, no header. The layout is
   known to the caller, so length is the integrity check for a *store*: a
   lookup advertises a hit only if ``st_size`` equals the expected size, and a
-  load succeeds only if ``bytes read == len(buffer)``. A partially written
-  object therefore reads as a miss.
+  load succeeds only if ``bytes read == len(buffer)``. That holds only
+  because a store writes the object's last byte on its own, after the rest
+  succeeded: a DFS write that fails part-way keeps the chunks that landed,
+  and if the last chunk was one of them the object would have its full size
+  with holes in it. As it is, a partially written object reads as a miss.
 * Length says nothing about a *remove*. A DFS read is one fetch per chunk
   with no snapshot across them, and the array layer decides "short read or
   hole?" from the highest chunk alone: if a remove lands between the fetches
@@ -458,6 +461,13 @@ class DaosL2Adapter(L2AdapterInterface):
         if config.verify_checksum and config.rank_guard:
             logger.warning("daos: verify_checksum is not applied with rank_guard")
         self._tail = _TRAILER_LEN if self._cksum else 0
+        # A DFS object's size is the highest byte written, so a store writes
+        # its last byte on its own, after everything else succeeded: an object
+        # that a failed store left behind is then always short, which every
+        # size check on every server takes for a miss. The guarded store
+        # writes whole objects only (its length akey goes last already).
+        self._seal_last = not config.rank_guard
+        self._chunk: Optional[int] = None
         # Keys whose stored bytes failed the checksum. The next store of one
         # rewrites it instead of skipping "already there with the right
         # size", so an object that is wrong at rest gets repaired.
@@ -782,40 +792,30 @@ class DaosL2Adapter(L2AdapterInterface):
         opened = False
         try:
             src, n = self._cbuf(obj)
+            total = n + self._tail
             have = self._dfs.stat_size(path)
             with self._lock:
                 suspect = key in self._suspect
-            if have == n + self._tail and not suspect:
+            if have == total and not suspect:
                 return 0
-            if have is not None and have != n + self._tail:
-                # Another size: torn, or the other layout. The create below
-                # does not truncate, so a longer object would keep its length
-                # and never pass the size check again. Another server may be
-                # reading it, so it goes the way a delete does.
+            if have is not None:
+                # Another size: torn, short, or the other layout. The create
+                # below does not truncate, so a longer object would keep its
+                # length and never pass the size check again. A suspect one
+                # has the right size: rewritten in place, a write that failed
+                # part-way would leave it at that size, part old and part new.
+                # Another server may be reading it, so it goes the way a
+                # delete does.
                 self._discard(path)
             h = self._dfs.open_rdwr_create(path)
             opened = True
             try:
-                wrote = n
-                if self._cksum:
-                    # Trailer first, so the object has its final size from the
-                    # first write on. Payload first left it at the bare-payload
-                    # size meanwhile, and a second store of the same key took
-                    # that for "another layout" and moved the object away from
-                    # under this one. An object whose payload is not all there
-                    # yet is no hazard here: its CRC does not match, so a load
-                    # of it is a miss, and marks it for the next store.
-                    tail = (ctypes.c_char * _TRAILER_LEN).from_buffer_copy(
-                        _TRAILER.pack(_TRAILER_MAGIC, zlib.crc32(obj.byte_array), n))
-                    if self._dfs.write_obj_from(h, n, _TRAILER_LEN, tail) != _TRAILER_LEN:
-                        wrote = -1
-                if wrote == n:
-                    wrote = self._dfs.write_obj_from(h, 0, n, src)
+                wrote = self._write_sealed(h, obj, src, n)
             finally:
                 self._dfs.close_obj(h)
             if wrote != n:
                 logger.warning("daos store short write %s: %d/%d", path, wrote, n)
-                self._clear_failed_store(key, path)
+                self._clear_failed_store(key, path, total)
                 return -1
             if suspect:
                 with self._lock:
@@ -826,23 +826,85 @@ class DaosL2Adapter(L2AdapterInterface):
             logger.warning("daos store failed %s: %s", path, e)
             self._note_error("store", e)
             if opened:
-                self._clear_failed_store(key, path)
+                self._clear_failed_store(key, path, n + self._tail)
             return -1
 
-    def _clear_failed_store(self, key: ObjectKey, path: str) -> None:
-        """Take away what a store that failed part-way left behind.
+    def _write_sealed(self, h, obj, src, n: int) -> int:
+        """Write the payload (and trailer) so that the object reaches its
+        full size only once all of it is there. Returns ``n`` on success.
 
         A DFS write that fails -- ENOSPC is the usual one -- does not undo
-        the chunks that did land, and the one that sets the size may be
-        among them: the object then has its full length with zero-filled
-        chunks in it. Left there, the next store of the key takes it for
-        "already present", and a lookup on any server takes it for a hit; a
-        load returns the holes as KV data (with no checksum to catch it).
-
-        It goes the way a delete does, since another server may be reading
-        it. Should that fail too, a plain remove; should that fail, the key
-        is marked so that this server's next store rewrites it.
+        the chunks that did land, and the chunk that sets the size may be
+        among them: the object would have its full length with zero-filled
+        chunks in it, which a lookup on any server takes for a hit and a
+        load returns as KV data. So the write that sets the size goes last,
+        on its own, and within one chunk: one chunk is one dkey, written in
+        one update that lands on every replica or on none (DTX). Until it
+        lands the object is short: a miss everywhere, and replaced by the
+        next store of the key.
         """
+        if not self._seal_last:              # guarded: no trailer, whole only
+            return self._dfs.write_obj_from(h, 0, n, src)
+        chunk = self._chunk_of(h)
+        if not self._cksum:
+            if n == 0:
+                return 0
+            if n <= chunk:                   # one chunk: one write is atomic
+                return self._dfs.write_obj_from(h, 0, n, src)
+            if self._dfs.write_obj_from(h, 0, n - 1, src) != n - 1:
+                return -1
+            last = (ctypes.c_char * 1).from_buffer_copy(bytes(obj.byte_array[n - 1:n]))
+            return n if self._dfs.write_obj_from(h, n - 1, 1, last) == 1 else -1
+        tail = _TRAILER.pack(_TRAILER_MAGIC, zlib.crc32(obj.byte_array), n)
+        total = n + len(tail)
+        if n and self._dfs.write_obj_from(h, 0, n, src) != n:
+            return -1
+        if chunk and n // chunk == (total - 1) // chunk:
+            # The trailer sits in one chunk: written whole, it seals. Writing
+            # it after the payload, not before, costs 28 MiB stores from 8
+            # threads about a fifth of their rate (DAOS 2.8.0, cxl2; one
+            # thread and objects of 1 MiB or less: no change). Not explained;
+            # the trailer is off by default.
+            parts = [(n, tail)]
+        else:                                # it straddles two chunks
+            parts = [(n, tail[:-1]), (total - 1, tail[-1:])]
+        for off, part in parts:
+            buf = (ctypes.c_char * len(part)).from_buffer_copy(part)
+            if self._dfs.write_obj_from(h, off, len(part), buf) != len(part):
+                return -1
+        return n
+
+    def _chunk_of(self, h) -> int:
+        """The container's file chunk size, learnt from the first object
+        opened for a store (every store here uses the container default).
+        0 when unknown, which makes every store write its last byte apart."""
+        if self._chunk is None:
+            try:
+                self._chunk = int(self._dfs.chunk_size(h))
+            except (AttributeError, DaosError, OSError, TypeError, ValueError) as e:
+                logger.info("daos: chunk size unknown (%s); sealing every store", e)
+                self._chunk = 0
+        return self._chunk
+
+    def _clear_failed_store(self, key: ObjectKey, path: str, total: int) -> None:
+        """Take away what a store that failed part-way left behind, to give
+        the space back; it is short (see :meth:`_write_sealed`), so leaving
+        it would cost space, not a wrong hit.
+
+        Only if it is still short: another server that stored the key in the
+        meantime has a whole object there, which must stay. (One that is
+        still writing has a short one; taking that away costs it a miss.)
+        It goes the way a delete does, since another server may be reading
+        it; should that fail, a plain remove; should that fail, it stays,
+        and the next store of the key replaces it.
+        """
+        try:
+            have = self._dfs.stat_size(path)
+        except (DaosError, OSError) as e:
+            logger.warning("daos store cleanup stat failed %s: %s", path, e)
+            have = -1
+        if have is None or (have == total and self._seal_last):
+            return
         try:
             self._discard(path)
             with self._lock:
@@ -859,15 +921,15 @@ class DaosL2Adapter(L2AdapterInterface):
             logger.warning("daos store cleanup remove failed %s: %s", path, e)
             self._note_error("store", e)
         with self._lock:
-            self._suspect.add(key)
+            if not self._seal_last:
+                self._suspect.add(key)
             self._stats["store_failed_left"] += 1
 
     def _claim_for_store(self, keys, objects, tid) -> bool:
-        """One store of a key at a time in this server. An object has its
-        final size before its payload is all there (always with the trailer,
-        and without it whenever the last chunk lands first), so a second store
-        that only looked at the size would report "already present" for an
-        object the first may yet fail to finish and take away.
+        """One store of a key at a time in this server. An object being
+        written is short until its last byte lands (see
+        :meth:`_write_sealed`), so a second store that only looked at the
+        size would take it for torn and move it away from under the first.
 
         The second is put off, not made to wait: a waiting store would sit on
         a task thread or an I/O worker that loads of other keys need. It is

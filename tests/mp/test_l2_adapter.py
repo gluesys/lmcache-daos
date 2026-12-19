@@ -425,25 +425,116 @@ def test_a_store_that_fails_part_way_leaves_nothing_a_lookup_could_hit():
             peer.close()
 
 
-def test_a_failed_store_that_cannot_be_cleared_is_rewritten_next_time():
-    dfs = FakeDfs()
-    ad, _ = make(dfs=dfs, delete_grace_s=10)
-    n, k = 4096, key(22)
-    real = _write_then_enospc(dfs)
-    move, remove = dfs.move, dfs.remove
+def test_a_failed_store_that_cannot_be_cleared_is_a_miss_everywhere():
+    # The object it leaves is short, so no server needs to know it failed:
+    # not the peer, not without a checksum, not this server after a restart.
+    for cksum in (False, True):
+        dfs = FakeDfs()
+        ad, _ = make(dfs=dfs, verify_checksum=cksum, delete_grace_s=10)
+        peer, _ = make(dfs=dfs, verify_checksum=cksum, delete_grace_s=10)
+        n, k = 4096, key(22)
+        total = n + ad._tail
+        real = _write_then_enospc(dfs)
+        move, remove = dfs.move, dfs.remove
 
-    def refuse(*a):
-        raise OSError(28, "ENOSPC")
-    dfs.move = dfs.remove = refuse
-    assert not _store(ad, [k], [FakeObj(n, b"s" * n)]).is_successful()
-    assert dfs.stat_size(ad._path(k)) == n, "left in place, full length"
-    dfs.write_obj_from, dfs.move, dfs.remove = real, move, remove
-    res = _store(ad, [k], [FakeObj(n, b"s" * n)])
-    assert res.is_successful() and res.bytes_transferred() == n, "rewritten, not skipped"
-    assert ad.report_status().get("store_failed_left") == 1
-    dst = FakeObj(n)
-    assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
-    ad.close()
+        def refuse(*a):
+            raise OSError(28, "ENOSPC")
+        dfs.move = dfs.remove = refuse
+        assert not _store(ad, [k], [FakeObj(n, b"s" * n)]).is_successful()
+        left = dfs.stat_size(ad._path(k))
+        assert left is not None and left < total, "left in place, short"
+        assert not _lookup(peer, [k], n).test(0), "another server: a miss"
+        assert not _lookup(ad, [k], n).test(0)
+        assert not _load(peer, [k], [FakeObj(n)]).test(0)
+        assert ad.report_status().get("store_failed_left") == 1
+        dfs.write_obj_from, dfs.move, dfs.remove = real, move, remove
+        res = _store(peer, [k], [FakeObj(n, b"s" * n)])
+        assert res.is_successful() and res.bytes_transferred() == n, "replaced, not skipped"
+        dst = FakeObj(n)
+        assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
+        ad.close()
+        peer.close()
+
+
+def test_a_failed_store_does_not_take_away_what_another_server_stored():
+    # A's write fails; before A gets to clean up, B stores the key whole.
+    from lmcache_daos.dfs_binding import DaosError
+    for cksum in (False, True):
+        for grace in (0, 10):
+            dfs = FakeDfs()
+            a, _ = make(dfs=dfs, verify_checksum=cksum, delete_grace_s=grace)
+            b, _ = make(dfs=dfs, verify_checksum=cksum, delete_grace_s=grace)
+            n, k = 4096, key(23)
+            real = dfs.write_obj_from
+            armed = [True]
+
+            def write(h, offset, length, src):
+                if armed[0] and offset == 0 and length > 64:
+                    armed[0] = False
+                    half = length // 2
+                    t = ctypes.cast(ctypes.addressof(src) + half, ctypes.POINTER(ctypes.c_char))
+                    real(h, half, length - half, t)
+                    assert _store(b, [k], [FakeObj(n, b"b" * n)]).is_successful()
+                    raise DaosError("dfs_sys_write", 28)
+                return real(h, offset, length, src)
+            dfs.write_obj_from = write
+            assert not _store(a, [k], [FakeObj(n, b"a" * n)]).is_successful()
+            assert dfs.stat_size(a._path(k)) == n + a._tail, "B's object stays"
+            assert a.report_status().get("store_failed_cleared") == 0
+            for ad in (a, b):
+                assert _lookup(ad, [k], n).test(0)
+                dst = FakeObj(n)
+                assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"b" * n
+            a.close()
+            b.close()
+
+
+def test_an_object_being_written_is_short_until_its_last_byte():
+    for cksum in (False, True):
+        dfs = FakeDfs()
+        ad, _ = make(dfs=dfs, verify_checksum=cksum)
+        n, k = 4096, key(24)
+        total = n + ad._tail
+        real = dfs.write_obj_from
+        seen = []
+
+        def write(h, offset, length, src):
+            seen.append((offset, length, dfs.stat_size(h)))
+            return real(h, offset, length, src)
+        dfs.write_obj_from = write
+        assert _store(ad, [k], [FakeObj(n, b"s" * n)]).is_successful()
+        assert seen[-1] == (total - 1, 1, total - 1), seen
+        assert all(off + ln < total for off, ln, _ in seen[:-1]), seen
+        dst = FakeObj(n)
+        assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
+        ad.close()
+
+
+def test_an_object_within_one_chunk_is_written_in_one_go():
+    # One chunk is one dkey and one update: no partial object to guard
+    # against. Larger ones, or any with a trailer, still seal.
+    # With a trailer, the payload goes first and the trailer seals: whole
+    # when it fits in one chunk, else its last byte apart.
+    for cksum, n, writes in ((False, 8192, [(0, 8192)]),
+                             (False, 8193, [(0, 8192), (8192, 1)]),
+                             (True, 4096, [(0, 4096), (4096, 16)]),
+                             (True, 8180, [(0, 8180), (8180, 15), (8195, 1)])):
+        dfs = FakeDfs()
+        dfs.chunk_size = lambda h: 8192
+        ad, _ = make(dfs=dfs, verify_checksum=cksum)
+        real = dfs.write_obj_from
+        seen = []
+
+        def write(h, offset, length, src):
+            seen.append((offset, length))
+            return real(h, offset, length, src)
+        dfs.write_obj_from = write
+        k = key(25)
+        assert _store(ad, [k], [FakeObj(n, b"s" * n)]).is_successful()
+        assert seen == writes, (cksum, n, seen)
+        dst = FakeObj(n)
+        assert _load(ad, [k], [dst]).test(0) and bytes(dst.buf) == b"s" * n
+        ad.close()
 
 
 def test_replacing_an_object_this_server_counted_does_not_count_it_twice():

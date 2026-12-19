@@ -22,19 +22,24 @@ Two adapters on one root, as two cache servers share a container:
 
 A miss is always a right answer. A hit with other bytes than were stored is
 the defect (WRONG in any of the counts); so is a store in step 3 that reports
-the key already there when it never was.
+the key already there when no whole object is (SKIPPED_NOT_WHOLE).
 
 Measured on DAOS 2.8.0 (4 ranks, RP_2GX, 1 MiB chunks, 32 GB pool, 28 MiB
 objects): of 67 stores failed with ENOSPC, 36 left a full-length object;
 before the fix B hit all 36 with zero-filled chunks and a second store of
-each skipped it as already there. With the fix, all 67 were cleared.
+each skipped it as already there. With the size set by the last write
+(and NO_CLEAR=1, so that nothing tidies up after it), every failed store
+left a short object: 67 of 67 at 28 MiB, 65 of 65 with CKSUM=1, 62 and 64
+at 1 MiB; B missed them all. With the clean-up on, all 67 were removed.
 
     DAOS_TEST_POOL=<pool> DAOS_TEST_CONT=<cont> python3 tests/mp/live_store_enospc.py
     T=8 SIZE_MIB=28 FAILS=60 ...    threads, object size, failures to collect
+    SIZE_KIB=64 NO_CLEAR=1          size in KiB instead; leave failed objects as they are
     CKSUM=1 GRACE=10 WAIT_S=120     adapter settings; seconds to wait for space
     DAOS_SYS=<name>                 DAOS system name when it is not daos_server
 
-Exit status: 0 no wrong hit, 1 wrong hits, 2 not a valid run (no store failed).
+Exit status: 0 pass, 1 wrong hits or a skip over an incomplete object, 2 not a
+valid run (no store failed).
 """
 
 import os
@@ -50,7 +55,10 @@ from lmcache.v1.distributed.api import ObjectKey  # noqa: E402
 from lmcache_daos.mp.l2_adapter import DaosL2Adapter, DaosL2AdapterConfig  # noqa: E402
 
 POOL, CONT = os.environ["DAOS_TEST_POOL"], os.environ["DAOS_TEST_CONT"]
-SIZE = int(os.environ.get("SIZE_MIB", "28")) << 20
+SIZE = (int(os.environ["SIZE_KIB"]) << 10 if os.environ.get("SIZE_KIB")
+        else int(os.environ.get("SIZE_MIB", "28")) << 20)
+# Leave what failed stores wrote where it is, to see what they leave.
+NO_CLEAR = os.environ.get("NO_CLEAR", "0") == "1"
 T = int(os.environ.get("T", "8"))
 FAILS = int(os.environ.get("FAILS", "60"))
 MAX_TRIES = int(os.environ.get("MAX_TRIES", "20000"))
@@ -90,6 +98,8 @@ def adapter():
 
 def main():
     a, b = adapter(), adapter()
+    if NO_CLEAR:
+        a._clear_failed_store = lambda *args: None
     data = {w: payload(w) for w in range(T)}
     stored, failed = [], []
     lock = threading.Lock()
@@ -211,21 +221,29 @@ def main():
         except OSError:
             pass
     time.sleep(WAIT_S)
-    again = {"rewritten": 0, "SKIPPED": 0, "store_failed": 0,
+    # A skip is right only for an object that really is whole: one whose
+    # every chunk landed before the error. A skip followed by a miss leaves
+    # the key unusable until some later store; followed by other bytes, it
+    # serves them.
+    again = {"rewritten": 0, "skipped_whole": 0, "SKIPPED_NOT_WHOLE": 0, "store_failed": 0,
              "load_miss": 0, "load_ok": 0, "LOAD_WRONG": 0}
     for w, k in failed:
         r = a._store_one((k, Obj(data[w])))
         if r < 0:
             again["store_failed"] += 1
             continue
-        again["rewritten" if r > 0 else "SKIPPED"] += 1
+        if r > 0:
+            again["rewritten"] += 1
         dst.buf[:] = b"\xff" * SIZE
         if not a._load_one((k, dst)):
-            again["load_miss"] += 1
+            kind = "load_miss"
         elif dst.buf == data[w]:
-            again["load_ok"] += 1
+            kind = "load_ok"
         else:
-            again["LOAD_WRONG"] += 1
+            kind = "LOAD_WRONG"
+        again[kind] += 1
+        if r == 0:
+            again["skipped_whole" if kind == "load_ok" else "SKIPPED_NOT_WHOLE"] += 1
     print("store again: %s" % again)
     sa, sb = a.report_status(), b.report_status()
     print("adapter: store_failed_cleared=%s store_failed_left=%s errors=%d "
@@ -242,8 +260,10 @@ def main():
     b.close()
     wrong = (res["PEER_HIT_WRONG"] + again["LOAD_WRONG"] + ok["STORED_WRONG"]
              + during["WRONG"])
-    print("VERDICT: %s (wrong hits %d)" % ("FAIL" if wrong else "PASS", wrong))
-    return 1 if wrong else 0
+    skipped = again["SKIPPED_NOT_WHOLE"]
+    print("VERDICT: %s (wrong hits %d, stores skipped over an incomplete object %d)" % (
+        "FAIL" if wrong or skipped else "PASS", wrong, skipped))
+    return 1 if wrong or skipped else 0
 
 
 if __name__ == "__main__":
