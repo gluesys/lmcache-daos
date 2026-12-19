@@ -80,7 +80,18 @@ from sglang.srt.mem_cache.hicache_storage import (
 
 from .dfs_binding import DaosError, DfsSys, warm_up_all_targets
 from .mp.guarded_kv import GuardedKV
-from .rank_guard import CLOSED, Breaker, CapacityIndex, S1BucketStore, S3FifoIndex
+from .rank_guard import (
+    CLOSED,
+    DEADLINE,
+    FULL,
+    NOT_READY,
+    SKIPPED,
+    UNREACHABLE,
+    Breaker,
+    CapacityIndex,
+    S1BucketStore,
+    S3FifoIndex,
+)
 
 if TYPE_CHECKING:
     from sglang.srt.mem_cache.pool_host import HostKVCache
@@ -97,12 +108,21 @@ _GUARDED_DKEY_MAGIC = b"SGH1"
 _GUARDED_DKEY_LEN = 48  # 4B magic + 12B ns_tag + 8B epoch + 24B name_hash
 _EPOCH_COMMIT_STRUCT = struct.Struct("<Q")  # committed_epoch
 _EPOCH_COMMIT_LEN = _EPOCH_COMMIT_STRUCT.size
-# (prepared_epoch, attempt_id, floor_epoch): floor_epoch carries forward the
-# highest committed or un-aborted epoch seen before this prepare so a later
-# Phase-1 ABORT on a lagging replica can never mask an earlier un-repaired
-# commit on another rank.
-_EPOCH_PREP_STRUCT = struct.Struct("<QQQ")
-_EPOCH_PREP_LEN = _EPOCH_PREP_STRUCT.size
+# <epoch_path>.prep layout:
+#   header (24B: <QQQ): (prepared_epoch, attempt_id, committed_floor)
+#   body   (16B * K: <QQ): un-aborted prior (pending_epoch, pending_attempt_id)
+# Separating confirmed committed_floor from attempt-identified pending prepares
+# guarantees an aborted prepare never masks a confirmed commit on an unreachable
+# rank, while still allowing a definitively aborted Phase-2 attempt to unblock
+# healthy ranks once its persistent ABORT tombstone is recorded.
+_EPOCH_PREP_HDR_STRUCT = struct.Struct("<QQQ")
+_EPOCH_PREP_HDR_LEN = _EPOCH_PREP_HDR_STRUCT.size
+_EPOCH_PREP_ITEM_STRUCT = struct.Struct("<QQ")
+_EPOCH_PREP_ITEM_LEN = _EPOCH_PREP_ITEM_STRUCT.size
+_EPOCH_PREP_MAX_PENDING = 128
+_EPOCH_PREP_MAX_LEN = (
+    _EPOCH_PREP_HDR_LEN + _EPOCH_PREP_MAX_PENDING * _EPOCH_PREP_ITEM_LEN
+)
 _EPOCH_ABORT_MARKER = b"A"
 
 
@@ -488,6 +508,8 @@ class DaosHiCacheStorage(HiCacheStorage):
         self._reclaim_started = False
         self._stale_epoch_reclaim_pending = False
         self._epoch_repair_pending = False
+        self._confirmed_aborts: Dict[Tuple[str, int, int], Set[int]] = {}
+        self._pending_commit_zombies: int = 0
 
         self._stats: Dict[str, Any] = {
             "exists_calls": 0,
@@ -655,6 +677,41 @@ class DaosHiCacheStorage(HiCacheStorage):
         return f"{epoch_path}.abort.{int(epoch)}.{int(attempt_id):016x}"
 
     @staticmethod
+    def _pack_guarded_prep(
+        prepared_epoch: int,
+        attempt_id: int,
+        committed_floor: int,
+        pending: Sequence[Tuple[int, int]] = (),
+    ) -> bytes:
+        parts = [
+            _EPOCH_PREP_HDR_STRUCT.pack(
+                prepared_epoch, attempt_id, committed_floor
+            )
+        ]
+        for ep, aid in pending:
+            parts.append(_EPOCH_PREP_ITEM_STRUCT.pack(ep, aid))
+        return b"".join(parts)
+
+    @staticmethod
+    def _unpack_guarded_prep(
+        raw: Optional[bytes],
+    ) -> Tuple[int, int, int, List[Tuple[int, int]]]:
+        if raw is None or len(raw) < _EPOCH_PREP_HDR_LEN:
+            return 0, 0, 0, []
+        rem = len(raw) - _EPOCH_PREP_HDR_LEN
+        if rem % _EPOCH_PREP_ITEM_LEN != 0:
+            return 0, 0, 0, []
+        p, aid, cfloor = _EPOCH_PREP_HDR_STRUCT.unpack_from(raw, 0)
+        pending: List[Tuple[int, int]] = []
+        off = _EPOCH_PREP_HDR_LEN
+        while off < len(raw):
+            pe, paid = _EPOCH_PREP_ITEM_STRUCT.unpack_from(raw, off)
+            if pe > 0:
+                pending.append((pe, paid))
+            off += _EPOCH_PREP_ITEM_LEN
+        return p, aid, cfloor, pending
+
+    @staticmethod
     def _guarded_dir_for_epoch(ns_base: str, epoch: int) -> str:
         return ns_base if epoch <= 0 else f"{ns_base}/e{epoch}"
 
@@ -705,32 +762,127 @@ class DaosHiCacheStorage(HiCacheStorage):
             return False
         return any(breaker.state(placement.rank(b)) != CLOSED for b in buckets)
 
+    @staticmethod
+    def _is_definitive_non_commit_rc(rc: Any) -> bool:
+        """Return True only when ``rc`` proves no write can land now or later."""
+        if rc in (SKIPPED, NOT_READY, FULL):
+            return True
+        return isinstance(rc, int) and not isinstance(rc, bool) and rc < 0 and rc not in UNREACHABLE
+
+    def _queue_confirmed_abort(
+        self, epoch_path: str, epoch: int, attempt_id: int
+    ) -> None:
+        """Record a non-blocking confirmed abort (safe to call from poller)."""
+        with self._lock:
+            if self._closed:
+                return
+            self._confirmed_aborts.setdefault((epoch_path, epoch, attempt_id), set())
+            self._epoch_repair_pending = True
+        self._evict_wake.set()
+
+    def _persist_confirmed_abort(
+        self,
+        epoch_path: str,
+        epoch: int,
+        attempt_id: int,
+        buckets: Sequence[int],
+    ) -> bool:
+        """Write an immutable abort tombstone across ``buckets``; queue failures."""
+        put_bytes = getattr(self._dfs, "put_bytes", None)
+        if not callable(put_bytes) or not buckets:
+            return True
+        ab_path = self._guarded_abort_path(epoch_path, epoch, attempt_id)
+        remaining: Set[int] = set()
+        for b in buckets:
+            try:
+                ok = bool(put_bytes(ab_path, _EPOCH_ABORT_MARKER, bucket=b))
+            except (DaosError, OSError, ValueError, RuntimeError) as e:
+                logger.warning("daos epoch abort write failed %s: %s", ab_path, e)
+                with self._lock:
+                    self._stats["errors"] += 1
+                ok = False
+            if not ok:
+                remaining.add(b)
+        if remaining:
+            with self._lock:
+                if not self._closed:
+                    prev = self._confirmed_aborts.get((epoch_path, epoch, attempt_id))
+                    if prev is None:
+                        self._confirmed_aborts[(epoch_path, epoch, attempt_id)] = (
+                            remaining
+                        )
+                    elif prev:
+                        prev.update(remaining)
+                    self._epoch_repair_pending = True
+            self._evict_wake.set()
+            return False
+        return True
+
+    def _flush_confirmed_aborts(self) -> bool:
+        """Flush queued confirmed Phase-2 abort tombstones to DAOS."""
+        with self._lock:
+            if not self._confirmed_aborts:
+                return True
+            snapshot = [
+                (k, set(v)) for k, v in self._confirmed_aborts.items()
+            ]
+        put_bytes = getattr(self._dfs, "put_bytes", None)
+        all_buckets = self._guarded_rank_buckets()
+        if not callable(put_bytes) or not all_buckets:
+            return False
+        all_done = True
+        for (ep_path, ep, aid), pending_b in snapshot:
+            targets = sorted(pending_b) if pending_b else list(all_buckets)
+            ab_path = self._guarded_abort_path(ep_path, ep, aid)
+            failed: Set[int] = set()
+            for b in targets:
+                if self._closed or self._stop_event.is_set():
+                    return False
+                try:
+                    ok = bool(put_bytes(ab_path, _EPOCH_ABORT_MARKER, bucket=b))
+                except (DaosError, OSError, ValueError, RuntimeError) as e:
+                    logger.warning("daos epoch abort flush failed %s: %s", ab_path, e)
+                    with self._lock:
+                        self._stats["errors"] += 1
+                    ok = False
+                if not ok:
+                    failed.add(b)
+            with self._lock:
+                if not failed:
+                    self._confirmed_aborts.pop((ep_path, ep, aid), None)
+                else:
+                    self._confirmed_aborts[(ep_path, ep, aid)] = failed
+                    all_done = False
+        return all_done
+
     def _read_guarded_epoch_state(
         self, epoch_path: str, *, require_all: bool = False
-    ) -> Tuple[bool, int, int, bool, int]:
+    ) -> Tuple[bool, int, int, bool, int, Tuple[Tuple[int, int], ...]]:
         """Read 2-phase epoch state across rank replicas.
 
         Committed epochs live at ``epoch_path`` (8B), Phase-1 prepares live at
-        ``<epoch_path>.prep`` (24B: ``(prepared_epoch, attempt_id,
-        floor_epoch)``), and Phase-1 aborts write an immutable per-attempt
-        tombstone at ``<epoch_path>.abort.<epoch>.<attempt_id>``. Separating
-        these records ensures neither a delayed PREPARE nor a delayed ABORT can
-        overwrite a newer committed epoch from another instance, while
-        ``floor_epoch`` preserves any higher committed or un-aborted attempt
-        across subsequent prepares so an abort on a lagging replica cannot mask
-        an un-repaired commit on an unreachable rank.
+        ``<epoch_path>.prep`` (24B header ``(prepared_epoch, attempt_id,
+        committed_floor)`` plus 16B ``(pending_epoch, pending_attempt_id)``
+        entries for any prior un-aborted attempts), and confirmed aborts write
+        an immutable per-attempt tombstone at
+        ``<epoch_path>.abort.<epoch>.<attempt_id>``.
+
+        Separating ``committed_floor`` from attempt-identified pending prepares
+        guarantees that:
+        * neither a delayed PREPARE nor a delayed ABORT can overwrite a newer
+          committed epoch from another instance,
+        * an aborted subsequent PREPARE on a lagging replica can never mask a
+          confirmed commit on an unreachable rank, and
+        * an uncommitted Phase-2 attempt whose persistent abort outcome is later
+          confirmed can unblock healthy ranks without forcing an epoch bump.
 
         Returns ``(ok, committed_epoch, max_prepared, needs_repair,
-        floor_epoch)``. When ``require_all`` is False (startup/sync), ``ok`` is
-        True once at least one rank answers and no answering replica holds an
-        un-aborted ``prepared > committed`` or ``floor_epoch > committed``
-        while another replica is unreachable. When ``require_all`` is True
-        (``clear()``), every rank replica must answer.
+        committed_floor, pending_attempts)``.
         """
         store = self._guarded_store()
         ready = getattr(store, "ready", None) if store is not None else None
         if ready is not None and not ready.is_set():
-            return False, 0, 0, False, 0
+            return False, 0, 0, False, 0, ()
         prep_path = self._guarded_prep_path(epoch_path)
         try:
             get_bytes = getattr(self._dfs, "get_bytes", None)
@@ -743,62 +895,76 @@ class DaosHiCacheStorage(HiCacheStorage):
                 answered = 0
                 max_c = 0
                 max_p = 0
-                max_floor = 0
+                max_cfloor = 0
                 min_c: Optional[int] = None
-                preps: List[Tuple[int, int, int]] = []
+                answering_buckets: List[int] = []
+                attempt_buckets: Dict[Tuple[int, int], List[int]] = {}
                 for b in buckets:
                     ok_c, raw_c = get_bytes(epoch_path, _EPOCH_COMMIT_LEN, bucket=b)
                     if not ok_c:
                         continue
-                    ok_p, raw_p = get_bytes(prep_path, _EPOCH_PREP_LEN, bucket=b)
+                    ok_p, raw_p = get_bytes(
+                        prep_path,
+                        _EPOCH_PREP_HDR_LEN,
+                        max_bytes=_EPOCH_PREP_MAX_LEN,
+                        bucket=b,
+                    )
                     if not ok_p:
                         continue
                     answered += 1
+                    answering_buckets.append(b)
                     c = 0 if raw_c is None else _EPOCH_COMMIT_STRUCT.unpack(raw_c)[0]
-                    if raw_p is None:
-                        p, aid, floor = 0, 0, 0
-                    else:
-                        p, aid, floor = _EPOCH_PREP_STRUCT.unpack(raw_p)
+                    p, aid, cfloor, pend = self._unpack_guarded_prep(raw_p)
                     if c > max_c:
                         max_c = c
                     if p > max_p:
                         max_p = p
                     if c > max_p:
                         max_p = c
-                    if floor > max_floor:
-                        max_floor = floor
+                    if cfloor > max_cfloor:
+                        max_cfloor = cfloor
                     min_c = c if min_c is None else min(min_c, c)
                     if p > 0:
-                        preps.append((b, p, aid))
+                        attempt_buckets.setdefault((p, aid), []).append(b)
+                    for pe, paid in pend:
+                        if pe > max_p:
+                            max_p = pe
+                        attempt_buckets.setdefault((pe, paid), []).append(b)
                 if require_all:
                     if answered != len(buckets):
-                        return False, 0, 0, False, 0
+                        return False, 0, 0, False, 0, ()
                 elif answered == 0:
-                    return False, 0, 0, False, 0
+                    return False, 0, 0, False, 0, ()
 
-                unresolved = max_floor if max_floor > max_c else 0
-                if (require_all or answered < len(buckets)) and max_p > max_c:
-                    by_attempt: Dict[Tuple[int, int], List[int]] = {}
-                    for b, p, aid in preps:
-                        if p > max_c:
-                            by_attempt.setdefault((p, aid), []).append(b)
-                    for (p, aid), p_buckets in by_attempt.items():
-                        ab_path = self._guarded_abort_path(epoch_path, p, aid)
+                committed_floor = max(max_c, max_cfloor)
+                pending_out: List[Tuple[int, int]] = []
+                if require_all or answered < len(buckets):
+                    if (
+                        not require_all
+                        and answered < len(buckets)
+                        and committed_floor > max_c
+                    ):
+                        # A confirmed committed epoch > max_c exists on an
+                        # unreachable rank: hold I/O until recovery.
+                        return False, 0, 0, False, 0, ()
+                    for (ep, aid), seen_in in sorted(attempt_buckets.items()):
+                        if ep <= committed_floor:
+                            continue
+                        ab_path = self._guarded_abort_path(epoch_path, ep, aid)
                         aborted = False
-                        for pb in p_buckets:
+                        probe_order = list(seen_in)
+                        for ob in answering_buckets:
+                            if ob not in seen_in:
+                                probe_order.append(ob)
+                        for pb in probe_order:
                             ok_ab, raw_ab = get_bytes(ab_path, 1, bucket=pb)
                             if ok_ab and raw_ab == _EPOCH_ABORT_MARKER:
                                 aborted = True
                                 break
-                        if not aborted and p > unresolved:
-                            unresolved = p
-
-                if not require_all and answered < len(buckets) and unresolved > max_c:
-                    # An answering replica holds an un-aborted PREPARE (or a
-                    # carried-forward floor_epoch from an earlier un-repaired
-                    # commit/prepare) above max_c while another replica is
-                    # unreachable: hold I/O until commit status can be confirmed.
-                    return False, 0, 0, False, 0
+                        if not aborted:
+                            if not require_all and answered < len(buckets):
+                                return False, 0, 0, False, 0, ()
+                            pending_out.append((ep, aid))
 
                 needs_repair = bool(
                     max_c > 0
@@ -807,48 +973,65 @@ class DaosHiCacheStorage(HiCacheStorage):
                         or (min_c is not None and min_c < max_c)
                     )
                 )
-                return True, max_c, max_p, needs_repair, max(max_c, unresolved)
+                return (
+                    True,
+                    max_c,
+                    max_p,
+                    needs_repair,
+                    committed_floor,
+                    tuple(pending_out),
+                )
             if callable(get_bytes):
                 ok, raw = get_bytes(epoch_path, _EPOCH_COMMIT_LEN)
                 if not ok:
-                    return False, 0, 0, False, 0
+                    return False, 0, 0, False, 0, ()
                 if raw is None:
-                    return True, 0, 0, False, 0
+                    return True, 0, 0, False, 0, ()
                 c = _EPOCH_COMMIT_STRUCT.unpack(raw)[0]
-                return True, c, c, False, c
+                return True, c, c, False, c, ()
             size = self._dfs.stat_size(epoch_path)
             if size is None or size != _EPOCH_COMMIT_LEN:
-                return True, 0, 0, False, 0
+                return True, 0, 0, False, 0, ()
             buf = ctypes.create_string_buffer(_EPOCH_COMMIT_LEN)
             if not self._dfs.read_segments(
                 epoch_path, [(ctypes.addressof(buf), _EPOCH_COMMIT_LEN)]
             ):
-                return False, 0, 0, False, 0
+                return False, 0, 0, False, 0, ()
             c = _EPOCH_COMMIT_STRUCT.unpack(buf.raw)[0]
-            return True, c, c, False, c
+            return True, c, c, False, c, ()
         except (DaosError, OSError, ValueError, RuntimeError) as e:
             logger.warning("daos epoch read failed %s: %s", epoch_path, e)
             with self._lock:
                 self._stats["errors"] += 1
-            return False, 0, 0, False, 0
+            return False, 0, 0, False, 0, ()
 
     def _commit_guarded_epoch(
-        self, epoch_path: str, next_epoch: int, *, floor_epoch: int = 0
+        self,
+        epoch_path: str,
+        next_epoch: int,
+        *,
+        committed_floor: int = 0,
+        pending_attempts: Sequence[Tuple[int, int]] = (),
     ) -> Tuple[Optional[int], bool]:
         """Persist ``next_epoch`` using 2-phase prepare -> commit across ranks.
 
-        Phase 1 writes ``(next_epoch, attempt_id, floor_epoch)`` to
-        ``<epoch_path>.prep`` only (never touching ``epoch_path``). If any rank
-        fails in Phase 1, an immutable per-attempt abort tombstone is written
-        to already-prepared buckets so surviving ranks remain usable while the
-        failed rank stays down, without ever overwriting a newer epoch
-        committed concurrently by another instance or erasing ``floor_epoch``
-        for any earlier un-repaired commit/prepare.
+        Phase 1 writes ``(next_epoch, attempt_id, committed_floor,
+        pending_attempts)`` to ``<epoch_path>.prep`` only (never touching
+        ``epoch_path``). If any rank fails in Phase 1, an immutable per-attempt
+        abort tombstone is written to already-prepared buckets.
 
         Phase 2 writes ``next_epoch`` to ``epoch_path`` only after every rank
         confirmed Phase 1. If at least one rank commits in Phase 2, the epoch
         rolls forward to ``next_epoch`` and any lagging rank is marked for
-        repair.
+        repair. If no rank commits in Phase 2:
+        * when every failure was a definitive non-commit (e.g. ``SKIPPED``,
+          ``NOT_READY``, ``FULL``, or deterministic server error — no
+          ``DEADLINE`` zombie or ``UNREACHABLE``), an immutable abort tombstone
+          is immediately persisted (or queued for flush on recovery);
+        * when any bucket returned ``DEADLINE``, the attempt remains pending
+          (holding partial restarts) until every parked zombie reaps with a
+          deterministic non-commit error, at which point its abort tombstone is
+          queued for persistence.
 
         Returns ``(committed_epoch_or_None, repair_needed)``.
         """
@@ -857,6 +1040,7 @@ class DaosHiCacheStorage(HiCacheStorage):
         commit_data = _EPOCH_COMMIT_STRUCT.pack(next_epoch)
         try:
             put_bytes = getattr(self._dfs, "put_bytes", None)
+            put_bytes_rc = getattr(self._dfs, "put_bytes_rc", None)
             buckets = self._guarded_rank_buckets()
             if (
                 callable(put_bytes)
@@ -868,34 +1052,121 @@ class DaosHiCacheStorage(HiCacheStorage):
                         self._stats["guard_dropped"] += 1
                     return None, False
                 attempt_id = (uuid.uuid4().int & ((1 << 64) - 1)) or 1
-                prep_data = _EPOCH_PREP_STRUCT.pack(
-                    next_epoch, attempt_id, floor_epoch
+                prep_data = self._pack_guarded_prep(
+                    next_epoch, attempt_id, committed_floor, pending_attempts
                 )
                 prepared_buckets: List[int] = []
                 for b in buckets:
                     if not put_bytes(prep_path, prep_data, bucket=b):
                         with self._lock:
                             self._stats["guard_dropped"] += 1
-                        ab_path = self._guarded_abort_path(
-                            epoch_path, next_epoch, attempt_id
-                        )
-                        for pb in prepared_buckets:
-                            put_bytes(ab_path, _EPOCH_ABORT_MARKER, bucket=pb)
+                        if prepared_buckets:
+                            self._persist_confirmed_abort(
+                                epoch_path, next_epoch, attempt_id, prepared_buckets
+                            )
                         return None, False
                     prepared_buckets.append(b)
                 # Phase 2: COMMIT on all rank replicas (writes committed key only).
                 committed_any = False
                 all_committed = True
+                ambiguous_any = False
+                reap_state: Dict[str, Any] = {
+                    "lock": threading.Lock(),
+                    "remaining": 0,
+                    "sealed": False,
+                    "unsafe": False,
+                    "tracked": False,
+                }
+
+                def _make_on_reap():
+                    def _on_reap(zrc) -> None:
+                        trigger_abort = False
+                        with reap_state["lock"]:
+                            if not (
+                                isinstance(zrc, int)
+                                and not isinstance(zrc, bool)
+                                and zrc < 0
+                                and zrc not in UNREACHABLE
+                            ):
+                                reap_state["unsafe"] = True
+                            reap_state["remaining"] -= 1
+                            if reap_state["sealed"] and reap_state["remaining"] == 0:
+                                if reap_state["tracked"]:
+                                    reap_state["tracked"] = False
+                                    with self._lock:
+                                        self._pending_commit_zombies = max(
+                                            0, self._pending_commit_zombies - 1
+                                        )
+                                if not reap_state["unsafe"]:
+                                    trigger_abort = True
+                        if trigger_abort:
+                            self._queue_confirmed_abort(
+                                epoch_path, next_epoch, attempt_id
+                            )
+
+                    return _on_reap
+
                 for b in buckets:
-                    if put_bytes(epoch_path, commit_data, bucket=b):
+                    if callable(put_bytes_rc):
+                        with reap_state["lock"]:
+                            reap_state["remaining"] += 1
+                        rc = put_bytes_rc(
+                            epoch_path,
+                            commit_data,
+                            bucket=b,
+                            on_reap=_make_on_reap(),
+                        )
+                    else:
+                        rc = (
+                            0
+                            if put_bytes(epoch_path, commit_data, bucket=b)
+                            else DEADLINE
+                        )
+                    if rc == 0:
                         committed_any = True
+                        if callable(put_bytes_rc):
+                            with reap_state["lock"]:
+                                reap_state["remaining"] -= 1
+                                reap_state["unsafe"] = True
                     else:
                         all_committed = False
                         with self._lock:
                             self._stats["guard_dropped"] += 1
-                if not committed_any:
+                        if rc == DEADLINE:
+                            ambiguous_any = True
+                        elif self._is_definitive_non_commit_rc(rc):
+                            if callable(put_bytes_rc):
+                                with reap_state["lock"]:
+                                    reap_state["remaining"] -= 1
+                        else:
+                            ambiguous_any = True
+                            if callable(put_bytes_rc):
+                                with reap_state["lock"]:
+                                    reap_state["remaining"] -= 1
+                                    reap_state["unsafe"] = True
+                if committed_any:
+                    return next_epoch, (not all_committed)
+                if not ambiguous_any:
+                    self._persist_confirmed_abort(
+                        epoch_path, next_epoch, attempt_id, buckets
+                    )
                     return None, False
-                return next_epoch, (not all_committed)
+                trigger_now = False
+                if callable(put_bytes_rc):
+                    with reap_state["lock"]:
+                        reap_state["sealed"] = True
+                        if reap_state["remaining"] == 0:
+                            if not reap_state["unsafe"]:
+                                trigger_now = True
+                        elif not reap_state["unsafe"]:
+                            reap_state["tracked"] = True
+                            with self._lock:
+                                self._pending_commit_zombies += 1
+                if trigger_now:
+                    self._persist_confirmed_abort(
+                        epoch_path, next_epoch, attempt_id, buckets
+                    )
+                return None, False
             if callable(put_bytes):
                 ok = bool(put_bytes(epoch_path, commit_data))
             else:
@@ -917,7 +1188,7 @@ class DaosHiCacheStorage(HiCacheStorage):
         return next_epoch, False
 
     def _repair_guarded_epoch_once(self) -> bool:
-        """Bring any lagging rank epoch replica up to the committed epoch."""
+        """Flush confirmed abort tombstones and sync lagging epoch replicas."""
         if not self._use_guarded_kv or not self._enter_dfs_user():
             return False
         try:
@@ -936,15 +1207,18 @@ class DaosHiCacheStorage(HiCacheStorage):
                     with self._lock:
                         self._epoch_repair_pending = False
                     return True
+                aborts_flushed = self._flush_confirmed_aborts()
                 with self._lock:
                     if self._closed or not self._ns_epoch_loaded:
                         return False
                     epoch_path = self._ns_epoch_path
                     target_c = self._ns_epoch
                 if not epoch_path or target_c <= 0:
-                    with self._lock:
-                        self._epoch_repair_pending = False
-                    return True
+                    if aborts_flushed:
+                        with self._lock:
+                            if not self._confirmed_aborts:
+                                self._epoch_repair_pending = False
+                    return aborts_flushed
                 readings: Dict[int, int] = {}
                 all_read = True
                 max_seen_c = target_c
@@ -969,7 +1243,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                 if max_seen_c > target_c:
                     target_c = max_seen_c
                 repaired = _EPOCH_COMMIT_STRUCT.pack(target_c)
-                all_synced = all_read
+                all_synced = all_read and aborts_flushed
                 for b, c in readings.items():
                     if self._closed or self._stop_event.is_set():
                         return False
@@ -987,7 +1261,11 @@ class DaosHiCacheStorage(HiCacheStorage):
                         all_synced = False
                 if all_synced:
                     with self._lock:
-                        if not self._closed and self._ns_epoch <= target_c:
+                        if (
+                            not self._closed
+                            and self._ns_epoch <= target_c
+                            and not self._confirmed_aborts
+                        ):
                             self._epoch_repair_pending = False
                 return all_synced
         finally:
@@ -1016,7 +1294,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                     ns_base = self._ns_base
                 if not epoch_path:
                     return False
-                ok, epoch, _prep, needs_repair, _floor = (
+                ok, epoch, _prep, needs_repair, _cfloor, _pending = (
                     self._read_guarded_epoch_state(epoch_path)
                 )
                 if not ok:
@@ -1078,7 +1356,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             needs_repair = False
             if self._use_guarded_kv:
                 epoch_path = self._guarded_epoch_path(ns)
-                epoch_loaded, epoch, _prep, needs_repair, _floor = (
+                epoch_loaded, epoch, _prep, needs_repair, _cfloor, _pending = (
                     self._read_guarded_epoch_state(epoch_path)
                 )
             ns_dir = (
@@ -1709,7 +1987,9 @@ class DaosHiCacheStorage(HiCacheStorage):
             return
         with self._lock:
             if self._closed or not (
-                self._stale_epoch_reclaim_pending or self._epoch_repair_pending
+                self._stale_epoch_reclaim_pending
+                or self._epoch_repair_pending
+                or self._pending_commit_zombies > 0
             ):
                 return
             if self._evict_thread is not None:
@@ -2633,7 +2913,8 @@ class DaosHiCacheStorage(HiCacheStorage):
                 with self._lock:
                     self._stats["guard_dropped"] += 1
                 return False
-            ok, persisted_c, persisted_p, _, floor_epoch = (
+            self._flush_confirmed_aborts()
+            ok, persisted_c, persisted_p, _, persisted_cfloor, pending_attempts = (
                 self._read_guarded_epoch_state(epoch_path, require_all=True)
             )
             if not ok:
@@ -2641,10 +2922,20 @@ class DaosHiCacheStorage(HiCacheStorage):
                     self._stats["guard_dropped"] += 1
                 return False
             base_c = max(cur_epoch, persisted_c)
-            prep_floor = max(base_c, floor_epoch)
+            committed_floor = max(base_c, persisted_cfloor)
+            filtered_pending = tuple(
+                (ep, aid) for ep, aid in pending_attempts if ep > committed_floor
+            )
+            if len(filtered_pending) > _EPOCH_PREP_MAX_PENDING:
+                with self._lock:
+                    self._stats["guard_dropped"] += 1
+                return False
             next_epoch = max(base_c, persisted_p) + 1
             committed_epoch, repair_needed = self._commit_guarded_epoch(
-                epoch_path, next_epoch, floor_epoch=prep_floor
+                epoch_path,
+                next_epoch,
+                committed_floor=committed_floor,
+                pending_attempts=filtered_pending,
             )
             if committed_epoch is None:
                 return False
@@ -2844,8 +3135,15 @@ class DaosHiCacheStorage(HiCacheStorage):
                             or self._epoch_repair_pending
                         ):
                             self._ensure_reclaim_worker()
-                    elif self._stale_epoch_reclaim_pending:
-                        self._reclaim_stale_epochs_once()
+                    else:
+                        if self._stale_epoch_reclaim_pending:
+                            self._reclaim_stale_epochs_once()
+                        if (
+                            self._stale_epoch_reclaim_pending
+                            or self._epoch_repair_pending
+                            or self._pending_commit_zombies > 0
+                        ):
+                            self._ensure_reclaim_worker()
 
             logger.info(
                 "DaosHiCacheStorage cleared %d objects in %s",

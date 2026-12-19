@@ -396,6 +396,20 @@ def home_only_bytes_skip_relocation():
     ck("home_bytes: after home recovery epoch 1 is preserved",
        kv.get_bytes(epoch_path, 8) == (True, e1))
 
+    # Variable-length get_bytes(max_bytes=...) and put_bytes_rc() return codes.
+    var_path = "/hc/.ns_epoch.ns-test.prep"
+    blob = b"A" * 40
+    ck("home_bytes: put_bytes_rc returns 0 on success",
+       kv.put_bytes_rc(var_path, blob) == 0)
+    ck("home_bytes: get_bytes with max_bytes reads variable-length blob",
+       kv.get_bytes(var_path, 24, max_bytes=64) == (True, blob))
+    ck("home_bytes: get_bytes rejects blob larger than max_bytes",
+       kv.get_bytes(var_path, 24, max_bytes=32) == (True, None))
+    br.miss(pl.rank(pl.bucket(kv._dkey(var_path))))
+    ck("home_bytes: put_bytes_rc returns SKIPPED when home rank is open",
+       kv.put_bytes_rc(var_path, blob) == G.SKIPPED)
+    br.success(pl.rank(pl.bucket(kv._dkey(var_path))))
+
 
 def main():
     for t in (roundtrip, uncommitted_is_absent, l1_buffers_never_reach_daos, dead_rank,

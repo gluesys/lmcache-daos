@@ -969,7 +969,8 @@ class S1BucketStore:
 
     def update_bucket(self, bucket: int, dkey: bytes,
                       items: Sequence[Tuple[bytes, object, int]],
-                      single: Union[bool, Sequence[bool]] = False):
+                      single: Union[bool, Sequence[bool]] = False,
+                      on_reap=None):
         """Write directly to ``bucket`` without relocation (for mutable metadata)."""
         if not self.ready.is_set():
             return NOT_READY
@@ -977,15 +978,19 @@ class S1BucketStore:
             with self._held_lock:
                 self._held.pop(dkey, None)
         return self._bucket_op(bucket, dkey, items, single, fetch=False,
-                               check_space=False)[0]
+                               on_reap=on_reap, check_space=False)[0]
 
     def update_home(self, dkey: bytes, items: Sequence[Tuple[bytes, object, int]],
-                    single: Union[bool, Sequence[bool]] = False):
+                    single: Union[bool, Sequence[bool]] = False,
+                    on_reap=None):
         """Write directly to ``dkey``'s home bucket without relocation."""
         if not self.ready.is_set():
             return NOT_READY
+        if on_reap is None:
+            return self.update_bucket(self.placement.bucket(dkey), dkey, items,
+                                      single=single)
         return self.update_bucket(self.placement.bucket(dkey), dkey, items,
-                                  single=single)
+                                  single=single, on_reap=on_reap)
 
     def punch(self, dkey: bytes, akeys: Optional[Sequence[bytes]] = None):
         """Remove a dkey, or only the named akeys under it. Returns rc. An

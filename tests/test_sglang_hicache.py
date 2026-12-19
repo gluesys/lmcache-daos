@@ -49,6 +49,7 @@ from lmcache_daos.mp.guarded_kv import GuardedKV  # noqa: E402
 from lmcache_daos.rank_guard import (  # noqa: E402
     CLOSED,
     DEADLINE,
+    DER_NOSPACE,
     NOT_READY,
     Breaker,
     BucketPlacement,
@@ -121,7 +122,10 @@ class FakeGuardedStore:
     def fetch(self, dkey: bytes, items, single=False, on_reap=None):
         return self.fetch_home(dkey, items, single=single, on_reap=on_reap)
 
-    def update_bucket(self, b: int, dkey: bytes, items, single=False) -> int:
+    def update_bucket(
+        self, b: int, dkey: bytes, items, single=False, on_reap=None
+    ) -> int:
+        del on_reap
         if not self.ready.is_set():
             return NOT_READY
         with self._lock:
@@ -134,8 +138,14 @@ class FakeGuardedStore:
                 self._data[(b, dkey, akey)] = ctypes.string_at(ctypes.addressof(buf), n)
             return 0
 
-    def update_home(self, dkey: bytes, items, single=False) -> int:
-        return self.update_bucket(self.placement.bucket(dkey), dkey, items, single=single)
+    def update_home(self, dkey: bytes, items, single=False, on_reap=None) -> int:
+        if on_reap is None:
+            return self.update_bucket(
+                self.placement.bucket(dkey), dkey, items, single=single
+            )
+        return self.update_bucket(
+            self.placement.bucket(dkey), dkey, items, single=single, on_reap=on_reap
+        )
 
     def update(self, dkey: bytes, items, single=False) -> int:
         return self.update_home(dkey, items, single=single)
@@ -2335,7 +2345,9 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         race_inspector = GuardedKV(store_race)
         for b in race_buckets:
             ok_c, raw_c = race_inspector.get_bytes(st_b._ns_epoch_path, 8, bucket=b)
-            ok_p, raw_p = race_inspector.get_bytes(race_prep_path, 24, bucket=b)
+            ok_p, raw_p = race_inspector.get_bytes(
+                race_prep_path, 24, max_bytes=2072, bucket=b
+            )
             self.assertTrue(ok_c and ok_p)
             assert raw_c is not None and raw_p is not None
             self.assertEqual(
@@ -2503,6 +2515,199 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         self.assertEqual(st_lag_repaired.batch_exists([ep1_r0_key]), 1)
         st_lag_repaired.close()
         st_lag2.close()
+
+        # Uncommitted Phase-2 COMMIT (zero replicas committed) must NOT pollute
+        # committed_floor once its persistent ABORT outcome is confirmed:
+        # (A) Definitive non-commit on both buckets (DER_NOSPACE) + second
+        #     PREPARE fails on bucket 1 -> restarting with rank 1 blocked keeps
+        #     guard_epoch == 0, _ns_epoch_loaded == True, and hits rank 0's key.
+        store_uncom = FakeGuardedStore(punch_hold=False)
+        st_uc0 = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_uncom)
+        )
+        st_uc0._evict_loop = lambda: None
+        st_uc0.register_mem_pool_host(pool)
+        uc_buckets = st_uc0._guarded_rank_buckets()
+        self.assertEqual(len(uc_buckets), 2)
+        uc_r0 = store_uncom.placement.rank(uc_buckets[0])
+        uc_r1 = store_uncom.placement.rank(uc_buckets[1])
+        uc_r0_key = ""
+        uidx = 0
+        while not uc_r0_key:
+            cand = f"uc_r0_{uidx}"
+            uidx += 1
+            dk = st_uc0._guarded_entry_dkey(st_uc0._ns_tag, 0, cand)
+            if store_uncom.placement.rank(store_uncom.placement.bucket(dk)) == uc_r0:
+                uc_r0_key = cand
+        pool.data[0].fill_(7.25)
+        self.assertEqual(
+            st_uc0.batch_set_v1([uc_r0_key], torch.arange(0, 4, dtype=torch.int64)),
+            [True],
+        )
+        st_uc0.close()
+
+        st_uc = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_uncom)
+        )
+        st_uc._evict_loop = lambda: None
+        st_uc.register_mem_pool_host(pool)
+        uc_prep_path = st_uc._guarded_prep_path(st_uc._ns_epoch_path)
+        uc_commit_dkey = GuardedKV._dkey(st_uc._ns_epoch_path)
+        uc_prep_dkey = GuardedKV._dkey(uc_prep_path)
+        orig_uc_update = store_uncom.update_bucket
+
+        def _fail_both_ep1_commits_and_ep2_b1_prep(
+            b: int, dkey: bytes, items, single=False, on_reap=None
+        ):
+            payload = b""
+            for akey, buf, n in items:
+                if akey == b"d":
+                    payload = ctypes.string_at(ctypes.addressof(buf), n)
+                    break
+            if (
+                dkey == uc_commit_dkey
+                and len(payload) == 8
+                and int.from_bytes(payload, "little") == 1
+            ):
+                return DER_NOSPACE
+            if (
+                b == uc_buckets[1]
+                and dkey == uc_prep_dkey
+                and len(payload) >= 24
+                and int.from_bytes(payload[:8], "little") == 2
+            ):
+                return DEADLINE
+            return orig_uc_update(b, dkey, items, single=single, on_reap=on_reap)
+
+        store_uncom.update_bucket = _fail_both_ep1_commits_and_ep2_b1_prep  # type: ignore[assignment]
+        st_uc.clear()
+        self.assertEqual(st_uc.report_stats()["guard_epoch"], 0)
+        st_uc.clear()
+        store_uncom.update_bucket = orig_uc_update  # type: ignore[assignment]
+        self.assertEqual(st_uc.report_stats()["guard_epoch"], 0)
+
+        store_uncom.down_ranks.add(uc_r1)
+        st_uc_restart = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_uncom)
+        )
+        st_uc_restart._evict_loop = lambda: None
+        st_uc_restart.register_mem_pool_host(pool)
+        self.assertTrue(st_uc_restart._ns_epoch_loaded)
+        self.assertEqual(st_uc_restart.report_stats()["guard_epoch"], 0)
+        self.assertEqual(st_uc_restart.batch_exists([uc_r0_key]), 1)
+        st_uc_restart.close()
+        st_uc.close()
+
+        # (B) Ambiguous DEADLINE on both Phase-2 COMMIT buckets keeps partial
+        #     restarts blocked while zombies are still in flight (even after a
+        #     second PREPARE fails on bucket 1 and aborts on bucket 0), then
+        #     unblocks once every zombie reaps with a deterministic non-commit
+        #     error and its ABORT tombstone is flushed; whereas (C) if any
+        #     zombie reaps with rc == 0 (late commit landed), partial restarts
+        #     stay blocked.
+        for late_commit_landed in (False, True):
+            store_z = FakeGuardedStore(punch_hold=False)
+            st_z0 = DaosHiCacheStorage(
+                _make_cfg(extra_config=extra), dfs=GuardedKV(store_z)
+            )
+            st_z0._evict_loop = lambda: None
+            st_z0.register_mem_pool_host(pool)
+            z_buckets = st_z0._guarded_rank_buckets()
+            z_r0 = store_z.placement.rank(z_buckets[0])
+            z_r1 = store_z.placement.rank(z_buckets[1])
+            z_r0_key = ""
+            zidx = 0
+            while not z_r0_key:
+                cand = f"z_r0_{int(late_commit_landed)}_{zidx}"
+                zidx += 1
+                dk = st_z0._guarded_entry_dkey(st_z0._ns_tag, 0, cand)
+                if store_z.placement.rank(store_z.placement.bucket(dk)) == z_r0:
+                    z_r0_key = cand
+            pool.data[0].fill_(8.5)
+            self.assertEqual(
+                st_z0.batch_set_v1([z_r0_key], torch.arange(0, 4, dtype=torch.int64)),
+                [True],
+            )
+            st_z0.close()
+
+            st_z = DaosHiCacheStorage(
+                _make_cfg(extra_config=extra), dfs=GuardedKV(store_z)
+            )
+            st_z._evict_loop = lambda: None
+            st_z.register_mem_pool_host(pool)
+            z_prep_path = st_z._guarded_prep_path(st_z._ns_epoch_path)
+            z_commit_dkey = GuardedKV._dkey(st_z._ns_epoch_path)
+            z_prep_dkey = GuardedKV._dkey(z_prep_path)
+            orig_z_update = store_z.update_bucket
+            zombie_reaps: List[Tuple[int, Any]] = []
+
+            def _deadline_ep1_commits_and_ep2_b1_prep(
+                b: int, dkey: bytes, items, single=False, on_reap=None
+            ):
+                payload = b""
+                for akey, buf, n in items:
+                    if akey == b"d":
+                        payload = ctypes.string_at(ctypes.addressof(buf), n)
+                        break
+                if (
+                    dkey == z_commit_dkey
+                    and len(payload) == 8
+                    and int.from_bytes(payload, "little") == 1
+                ):
+                    zombie_reaps.append((b, on_reap))
+                    return DEADLINE
+                if (
+                    b == z_buckets[1]
+                    and dkey == z_prep_dkey
+                    and len(payload) >= 24
+                    and int.from_bytes(payload[:8], "little") == 2
+                ):
+                    return DEADLINE
+                return orig_z_update(b, dkey, items, single=single, on_reap=on_reap)
+
+            store_z.update_bucket = _deadline_ep1_commits_and_ep2_b1_prep  # type: ignore[assignment]
+            st_z.clear()
+            self.assertEqual(len(zombie_reaps), 2)
+            self.assertEqual(st_z.report_stats()["guard_epoch"], 0)
+            # Second clear() fails PREPARE on bucket 1 and aborts epoch 2 on
+            # bucket 0 while preserving epoch 1's pending (epoch, attempt_id).
+            st_z.clear()
+            store_z.update_bucket = orig_z_update  # type: ignore[assignment]
+            self.assertEqual(st_z.report_stats()["guard_epoch"], 0)
+
+            # Before zombies reap, rank 1 blocked -> must hold I/O.
+            store_z.down_ranks.add(z_r1)
+            st_z_before = DaosHiCacheStorage(
+                _make_cfg(extra_config=extra), dfs=GuardedKV(store_z)
+            )
+            st_z_before._evict_loop = lambda: None
+            st_z_before.register_mem_pool_host(pool)
+            self.assertFalse(st_z_before._ns_epoch_loaded)
+            st_z_before.close()
+            store_z.down_ranks.discard(z_r1)
+
+            # Reap both Phase-2 zombies.
+            for idx_z, (_zb, cb) in enumerate(zombie_reaps):
+                self.assertIsNotNone(cb)
+                zrc = 0 if (late_commit_landed and idx_z == 1) else DER_NOSPACE
+                cb(zrc)
+            st_z.repair_guarded_epoch_now()
+
+            # Block rank 1 again and restart.
+            store_z.down_ranks.add(z_r1)
+            st_z_after = DaosHiCacheStorage(
+                _make_cfg(extra_config=extra), dfs=GuardedKV(store_z)
+            )
+            st_z_after._evict_loop = lambda: None
+            st_z_after.register_mem_pool_host(pool)
+            if late_commit_landed:
+                self.assertFalse(st_z_after._ns_epoch_loaded)
+            else:
+                self.assertTrue(st_z_after._ns_epoch_loaded)
+                self.assertEqual(st_z_after.report_stats()["guard_epoch"], 0)
+                self.assertEqual(st_z_after.batch_exists([z_r0_key]), 1)
+            st_z_after.close()
+            st_z.close()
 
     def test_rank_guard_config_validation(self):
         dfs = FakeDfs()

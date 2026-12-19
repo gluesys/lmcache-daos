@@ -36,6 +36,7 @@ the zombie that holds it.
 from __future__ import annotations
 
 import ctypes
+import inspect
 import mmap
 import threading
 from typing import Dict, List, Optional, Sequence, Tuple, Union
@@ -259,20 +260,35 @@ class GuardedKV:
                 return SKIPPED, None
         return self.store.fetch(dkey, items, single=single)
 
+    @staticmethod
+    def _accepts_kwarg(fn, name: str) -> bool:
+        try:
+            params = inspect.signature(fn).parameters
+        except (TypeError, ValueError):
+            return False
+        return name in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+
     def _store_update_home(
         self,
         dkey: bytes,
         items: Sequence[Tuple[bytes, object, int]],
         single: Union[bool, Sequence[bool]] = False,
         bucket: Optional[int] = None,
+        on_reap=None,
     ):
         if bucket is not None:
             fn = getattr(self.store, "update_bucket", None)
             if callable(fn):
+                if on_reap is not None and self._accepts_kwarg(fn, "on_reap"):
+                    return fn(bucket, dkey, items, single=single, on_reap=on_reap)
                 return fn(bucket, dkey, items, single=single)
         else:
             fn = getattr(self.store, "update_home", None)
             if callable(fn):
+                if on_reap is not None and self._accepts_kwarg(fn, "on_reap"):
+                    return fn(dkey, items, single=single, on_reap=on_reap)
                 return fn(dkey, items, single=single)
         ready = getattr(self.store, "ready", None)
         if ready is not None and not ready.is_set():
@@ -285,15 +301,16 @@ class GuardedKV:
                 return SKIPPED
         return self.store.update(dkey, items, single=single)
 
-    def put_bytes(
+    def put_bytes_rc(
         self,
         path: Union[str, bytes],
         data: bytes,
         *,
         bucket: Optional[int] = None,
-    ) -> bool:
+        on_reap=None,
+    ):
         """Atomically store a small byte blob directly on its home (or given)
-        bucket without relocation, via a private bounce buffer."""
+        bucket without relocation, returning the raw store result code."""
         self._obj._check()
         n = len(data)
         dkey = self._dkey(path)
@@ -307,12 +324,25 @@ class GuardedKV:
         else:
             items = [(AKEY_LEN, size, 8)]
             single = True
-        rc = self._store_update_home(dkey, items, single=single, bucket=bucket)
+        rc = self._store_update_home(
+            dkey, items, single=single, bucket=bucket, on_reap=on_reap
+        )
         if rc != 0:
-            return False                 # copy may still be read by a zombie
+            return rc                    # copy may still be read by a zombie
         if copy is not None:
             self._bounce.put(copy)
-        return True
+        return 0
+
+    def put_bytes(
+        self,
+        path: Union[str, bytes],
+        data: bytes,
+        *,
+        bucket: Optional[int] = None,
+    ) -> bool:
+        """Atomically store a small byte blob directly on its home (or given)
+        bucket without relocation, via a private bounce buffer."""
+        return self.put_bytes_rc(path, data, bucket=bucket) == 0
 
     def get_bytes(
         self,
@@ -320,16 +350,26 @@ class GuardedKV:
         expected_bytes: int,
         *,
         bucket: Optional[int] = None,
+        max_bytes: Optional[int] = None,
     ) -> Tuple[bool, Optional[bytes]]:
         """Fetch a small committed blob directly from its home (or given)
         bucket without relocation, distinguishing absent from unreachable.
 
-        Returns ``(True, data)`` on an exact-size hit, ``(True, None)`` when
-        the bucket answered and the key is absent/mismatched, and
-        ``(False, None)`` when the store is not ready, timed out, or skipped.
+        When ``max_bytes`` is None, requires an exact length match against
+        ``expected_bytes``; otherwise accepts any length in
+        ``[expected_bytes, max_bytes]``.
+
+        Returns ``(True, data)`` on a hit, ``(True, None)`` when the bucket
+        answered and the key is absent/out-of-range, and ``(False, None)``
+        when the store is not ready, timed out, or skipped.
         """
         if expected_bytes <= 0:
             raise ValueError(f"expected_bytes must be > 0, got {expected_bytes}")
+        hi = expected_bytes if max_bytes is None else max_bytes
+        if hi < expected_bytes:
+            raise ValueError(
+                f"max_bytes ({hi}) must be >= expected_bytes ({expected_bytes})"
+            )
         self._obj._check()
         dkey = self._dkey(path)
         len_buf = ctypes.create_string_buffer(8)
@@ -340,18 +380,19 @@ class GuardedKV:
             return False, None
         if not got or got[0] != 8:
             return True, None
-        if int.from_bytes(len_buf.raw, "little") != expected_bytes:
+        size = int.from_bytes(len_buf.raw, "little")
+        if size < expected_bytes or size > hi:
             return True, None
-        bounce = self._bounce.get(expected_bytes)
+        bounce = self._bounce.get(size)
         rc, got = self._store_fetch_home(
-            dkey, [(AKEY_DATA, bounce, expected_bytes)], single=False, bucket=bucket
+            dkey, [(AKEY_DATA, bounce, size)], single=False, bucket=bucket
         )
         if rc != 0:
             return False, None           # bounce may still be written by a zombie
-        if not got or got[0] != expected_bytes:
+        if not got or got[0] != size:
             self._bounce.put(bounce)
             return True, None
-        out = ctypes.string_at(ctypes.addressof(bounce), expected_bytes)
+        out = ctypes.string_at(ctypes.addressof(bounce), size)
         self._bounce.put(bounce)
         return True, out
 
