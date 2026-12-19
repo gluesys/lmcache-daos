@@ -226,9 +226,12 @@ def relocator_budget_boundary():
     rl = G.Relocator(pl, br, budget=64)
 
     class RelocatingDictStore(DictStore):
-        def __init__(self):
+        def __init__(self, *, expose_home_ops=True):
             super().__init__()
             self.buckets = {}
+            self.placement = pl
+            self.breaker = br
+            self._expose_home_ops = expose_home_ops
 
         def _bucket_fetch(self, b, dkey, items):
             if br.state(pl.rank(b)) != G.CLOSED:
@@ -259,6 +262,18 @@ def relocator_budget_boundary():
                 lambda b: self._bucket_update(b, dkey, items),
                 sum(int(x[2]) for x in items),
             )
+
+        def fetch_bucket(self, b, dkey, items, single=False, on_reap=None):
+            return self._bucket_fetch(b, dkey, items)
+
+        def update_bucket(self, b, dkey, items, single=False):
+            return self._bucket_update(b, dkey, items)
+
+        def fetch_home(self, dkey, items, single=False, on_reap=None):
+            return self._bucket_fetch(pl.bucket(dkey), dkey, items)
+
+        def update_home(self, dkey, items, single=False):
+            return self._bucket_update(pl.bucket(dkey), dkey, items)
 
     st = RelocatingDictStore()
     kv = GuardedKV(st)
@@ -293,9 +308,99 @@ def relocator_budget_boundary():
        (not ok2) and kv.stat_size(r0_paths[1]) is None)
 
 
+def home_only_bytes_skip_relocation():
+    """put_bytes/get_bytes target only the home bucket (never relocate), while
+    ordinary KV pages still relocate across ranks."""
+    pl = G.BucketPlacement(16, lambda b: b % 2)
+    br = G.Breaker(threshold=1, max_open_secs=60.0)
+    rl = G.Relocator(pl, br, budget=1024)
+
+    class HomeAwareRelocatingStore(DictStore):
+        def __init__(self):
+            super().__init__()
+            self.buckets = {}
+            self.placement = pl
+            self.breaker = br
+
+        def _bucket_fetch(self, b, dkey, items):
+            if br.state(pl.rank(b)) != G.CLOSED:
+                return G.SKIPPED, None
+            got = []
+            for ak, buf, n in items:
+                v = self.buckets.get((b, dkey, ak))
+                if v is None:
+                    got.append(0)
+                else:
+                    ctypes.memmove(buf, v, min(n, len(v)))
+                    got.append(min(n, len(v)))
+            return 0, got
+
+        def _bucket_update(self, b, dkey, items):
+            if br.state(pl.rank(b)) != G.CLOSED:
+                return G.SKIPPED
+            for ak, buf, n in items:
+                self.buckets[(b, dkey, ak)] = ctypes.string_at(buf, n)
+            return 0
+
+        def fetch(self, dkey, items, single=False, on_reap=None):
+            return rl.fetch(dkey, lambda b: self._bucket_fetch(b, dkey, items))
+
+        def update(self, dkey, items, single=False):
+            return rl.update(
+                dkey,
+                lambda b: self._bucket_update(b, dkey, items),
+                sum(int(x[2]) for x in items),
+            )
+
+        def fetch_home(self, dkey, items, single=False, on_reap=None):
+            return self._bucket_fetch(pl.bucket(dkey), dkey, items)
+
+        def update_home(self, dkey, items, single=False):
+            return self._bucket_update(pl.bucket(dkey), dkey, items)
+
+    st = HomeAwareRelocatingStore()
+    kv = GuardedKV(st)
+    epoch_path = "/hc/.ns_epoch.ns-test"
+    home_rank = pl.rank(pl.bucket(kv._dkey(epoch_path)))
+    e1 = (1).to_bytes(8, "little")
+    e2 = (2).to_bytes(8, "little")
+
+    ck("home_bytes: write epoch 1 to home succeeds", kv.put_bytes(epoch_path, e1))
+    ck("home_bytes: read epoch 1 from home hits", kv.get_bytes(epoch_path, 8) == (True, e1))
+
+    # Open home breaker: put_bytes must NOT relocate to alt, and get_bytes must
+    # report unreachable (False, None). Ordinary KV writes still relocate.
+    br.miss(home_rank)
+    alt_b = pl.alt(kv._dkey(epoch_path))
+    ck("home_bytes: epoch 2 write fails when home rank is down",
+       kv.put_bytes(epoch_path, e2) is False
+       and (alt_b, kv._dkey(epoch_path), AKEY_LEN) not in st.buckets)
+    ck("home_bytes: get_bytes reports unreachable when home rank is down",
+       kv.get_bytes(epoch_path, 8) == (False, None))
+
+    # Find a KV page whose home rank is down and confirm KV relocation still works.
+    kv_path = "/kv_reloc_0"
+    idx = 0
+    while pl.rank(pl.bucket(kv._dkey(kv_path))) != home_rank:
+        idx += 1
+        kv_path = "/kv_reloc_%d" % idx
+    src = ctypes.create_string_buffer(b"K" * 32, 32)
+    dst = ctypes.create_string_buffer(32)
+    ck("home_bytes: normal KV page still relocates during home outage",
+       kv.write_segments(kv_path, [(ctypes.addressof(src), 32)])
+       and kv.read_segments(kv_path, [(ctypes.addressof(dst), 32)])
+       and dst.raw == b"K" * 32)
+
+    # After home recovers, get_bytes returns the original epoch 1 untouched.
+    br.success(home_rank)
+    ck("home_bytes: after home recovery epoch 1 is preserved",
+       kv.get_bytes(epoch_path, 8) == (True, e1))
+
+
 def main():
     for t in (roundtrip, uncommitted_is_absent, l1_buffers_never_reach_daos, dead_rank,
-              bounce_reuse, multi_segment_scatter_gather, relocator_budget_boundary):
+              bounce_reuse, multi_segment_scatter_gather, relocator_budget_boundary,
+              home_only_bytes_skip_relocation):
         print(t.__name__)
         t()
     print("FAIL" if fails else "OK", "(%d failed)" % fails)

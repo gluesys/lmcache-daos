@@ -848,9 +848,10 @@ class S1BucketStore:
 
     def _bucket_op(self, b: int, dkey: bytes, items,
                    single: Union[bool, Sequence[bool]], fetch: bool,
-                   on_reap=None, relocated: bool = False):
+                   on_reap=None, relocated: bool = False,
+                   check_space: bool = True):
         from . import obj_binding as ob
-        if not fetch and self.space is not None:
+        if not fetch and check_space and self.space is not None:
             f = self.space.bucket_frac(b)
             if f is not None and (f < self.admit_all_at or
                                   (relocated and f < self.admit_new_at)):
@@ -945,10 +946,46 @@ class S1BucketStore:
         ``on_reap`` is when they are free again."""
         return self._op(dkey, items, single, fetch=True, on_reap=on_reap)
 
+    def fetch_bucket(self, bucket: int, dkey: bytes,
+                     items: Sequence[Tuple[bytes, object, int]],
+                     single: Union[bool, Sequence[bool]] = False, on_reap=None):
+        """Fetch directly from ``bucket`` without relocation."""
+        if not self.ready.is_set():
+            return NOT_READY, None
+        return self._bucket_op(bucket, dkey, items, single, fetch=True, on_reap=on_reap)
+
+    def fetch_home(self, dkey: bytes, items: Sequence[Tuple[bytes, object, int]],
+                   single: Union[bool, Sequence[bool]] = False, on_reap=None):
+        """Fetch directly from ``dkey``'s home bucket without relocation."""
+        if not self.ready.is_set():
+            return NOT_READY, None
+        return self._bucket_op(self.placement.bucket(dkey), dkey, items, single,
+                               fetch=True, on_reap=on_reap)
+
     def update(self, dkey: bytes, items: Sequence[Tuple[bytes, object, int]],
                single: Union[bool, Sequence[bool]] = False):
         """Returns rc. A put that is not 0 is dropped -- it is a cache."""
         return self._op(dkey, items, single, fetch=False)[0]
+
+    def update_bucket(self, bucket: int, dkey: bytes,
+                      items: Sequence[Tuple[bytes, object, int]],
+                      single: Union[bool, Sequence[bool]] = False):
+        """Write directly to ``bucket`` without relocation (for mutable metadata)."""
+        if not self.ready.is_set():
+            return NOT_READY
+        if self._held:
+            with self._held_lock:
+                self._held.pop(dkey, None)
+        return self._bucket_op(bucket, dkey, items, single, fetch=False,
+                               check_space=False)[0]
+
+    def update_home(self, dkey: bytes, items: Sequence[Tuple[bytes, object, int]],
+                    single: Union[bool, Sequence[bool]] = False):
+        """Write directly to ``dkey``'s home bucket without relocation."""
+        if not self.ready.is_set():
+            return NOT_READY
+        return self.update_bucket(self.placement.bucket(dkey), dkey, items,
+                                  single=single)
 
     def punch(self, dkey: bytes, akeys: Optional[Sequence[bytes]] = None):
         """Remove a dkey, or only the named akeys under it. Returns rc. An

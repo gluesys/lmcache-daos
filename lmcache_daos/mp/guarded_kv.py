@@ -38,10 +38,10 @@ from __future__ import annotations
 import ctypes
 import mmap
 import threading
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 from .. import serde_v3
-from ..rank_guard import Dropped, GuardedObj, S1BucketStore
+from ..rank_guard import CLOSED, NOT_READY, SKIPPED, Dropped, GuardedObj, S1BucketStore
 
 AKEY_DATA = b"d"
 AKEY_LEN = b"n"
@@ -91,14 +91,16 @@ class GuardedKV:
         self._bounce = _BouncePool(bounce_max_bytes)
 
     @staticmethod
-    def _dkey(path: str) -> bytes:
+    def _dkey(path: Union[str, bytes]) -> bytes:
+        if isinstance(path, (bytes, bytearray)):
+            return bytes(path)
         return serde_v3.dkey_for_str(path)
 
     # -- the DFS-shaped surface DaosL2Adapter uses ---------------------------
     def mkdir_p(self, path: str) -> None:
         return None                      # no directories in a dkey namespace
 
-    def stat_size(self, path: str) -> Optional[int]:
+    def stat_size(self, path: Union[str, bytes]) -> Optional[int]:
         """Committed length, or None: absent, uncommitted, or not reachable
         now (a skipped or timed-out rank is a miss, not an error)."""
         buf = ctypes.create_string_buffer(8)
@@ -168,7 +170,7 @@ class GuardedKV:
         return length
 
     def write_segments(
-        self, path: str, segments: Sequence[Tuple[int, int]]
+        self, path: Union[str, bytes], segments: Sequence[Tuple[int, int]]
     ) -> bool:
         """Gather ``(ptr, nbytes)`` segments into a private bounce buffer and
         commit payload and length atomically in one DAOS update.
@@ -197,7 +199,7 @@ class GuardedKV:
         return self._commit_copy(dkey, copy, total)
 
     def read_segments(
-        self, path: str, segments: Sequence[Tuple[int, int]]
+        self, path: Union[str, bytes], segments: Sequence[Tuple[int, int]]
     ) -> bool:
         """Fetch a committed object via a private bounce buffer and scatter
         into ``(ptr, nbytes)`` destination segments.
@@ -231,21 +233,99 @@ class GuardedKV:
         self._bounce.put(bounce)
         return True
 
-    def put_bytes(self, path: str, data: bytes) -> bool:
-        """Atomically store a small byte blob via a private bounce buffer."""
+    def _store_fetch_home(
+        self,
+        dkey: bytes,
+        items: Sequence[Tuple[bytes, object, int]],
+        single: Union[bool, Sequence[bool]] = False,
+        bucket: Optional[int] = None,
+    ):
+        if bucket is not None:
+            fn = getattr(self.store, "fetch_bucket", None)
+            if callable(fn):
+                return fn(bucket, dkey, items, single=single)
+        else:
+            fn = getattr(self.store, "fetch_home", None)
+            if callable(fn):
+                return fn(dkey, items, single=single)
+        ready = getattr(self.store, "ready", None)
+        if ready is not None and not ready.is_set():
+            return NOT_READY, None
+        placement = getattr(self.store, "placement", None)
+        breaker = getattr(self.store, "breaker", None)
+        if placement is not None and breaker is not None:
+            b = placement.bucket(dkey) if bucket is None else bucket
+            if breaker.state(placement.rank(b)) != CLOSED:
+                return SKIPPED, None
+        return self.store.fetch(dkey, items, single=single)
+
+    def _store_update_home(
+        self,
+        dkey: bytes,
+        items: Sequence[Tuple[bytes, object, int]],
+        single: Union[bool, Sequence[bool]] = False,
+        bucket: Optional[int] = None,
+    ):
+        if bucket is not None:
+            fn = getattr(self.store, "update_bucket", None)
+            if callable(fn):
+                return fn(bucket, dkey, items, single=single)
+        else:
+            fn = getattr(self.store, "update_home", None)
+            if callable(fn):
+                return fn(dkey, items, single=single)
+        ready = getattr(self.store, "ready", None)
+        if ready is not None and not ready.is_set():
+            return NOT_READY
+        placement = getattr(self.store, "placement", None)
+        breaker = getattr(self.store, "breaker", None)
+        if placement is not None and breaker is not None:
+            b = placement.bucket(dkey) if bucket is None else bucket
+            if breaker.state(placement.rank(b)) != CLOSED:
+                return SKIPPED
+        return self.store.update(dkey, items, single=single)
+
+    def put_bytes(
+        self,
+        path: Union[str, bytes],
+        data: bytes,
+        *,
+        bucket: Optional[int] = None,
+    ) -> bool:
+        """Atomically store a small byte blob directly on its home (or given)
+        bucket without relocation, via a private bounce buffer."""
+        self._obj._check()
         n = len(data)
         dkey = self._dkey(path)
+        size = (ctypes.c_char * 8).from_buffer_copy(n.to_bytes(8, "little"))
         copy = None
         if n > 0:
             copy = self._bounce.get(n)
             ctypes.memmove(copy, data, n)
-        return self._commit_copy(dkey, copy, n)
+            items = [(AKEY_DATA, copy, n), (AKEY_LEN, size, 8)]
+            single: Union[bool, Sequence[bool]] = (False, True)
+        else:
+            items = [(AKEY_LEN, size, 8)]
+            single = True
+        rc = self._store_update_home(dkey, items, single=single, bucket=bucket)
+        if rc != 0:
+            return False                 # copy may still be read by a zombie
+        if copy is not None:
+            self._bounce.put(copy)
+        return True
 
-    def get_bytes(self, path: str, expected_bytes: int) -> Tuple[bool, Optional[bytes]]:
-        """Fetch a small committed blob, distinguishing absent from unreachable.
+    def get_bytes(
+        self,
+        path: Union[str, bytes],
+        expected_bytes: int,
+        *,
+        bucket: Optional[int] = None,
+    ) -> Tuple[bool, Optional[bytes]]:
+        """Fetch a small committed blob directly from its home (or given)
+        bucket without relocation, distinguishing absent from unreachable.
 
         Returns ``(True, data)`` on an exact-size hit, ``(True, None)`` when
-        the store answered and the key is absent/mismatched, and
+        the bucket answered and the key is absent/mismatched, and
         ``(False, None)`` when the store is not ready, timed out, or skipped.
         """
         if expected_bytes <= 0:
@@ -253,7 +333,9 @@ class GuardedKV:
         self._obj._check()
         dkey = self._dkey(path)
         len_buf = ctypes.create_string_buffer(8)
-        rc, got = self.store.fetch(dkey, [(AKEY_LEN, len_buf, 8)], single=True)
+        rc, got = self._store_fetch_home(
+            dkey, [(AKEY_LEN, len_buf, 8)], single=True, bucket=bucket
+        )
         if rc != 0:
             return False, None
         if not got or got[0] != 8:
@@ -261,7 +343,9 @@ class GuardedKV:
         if int.from_bytes(len_buf.raw, "little") != expected_bytes:
             return True, None
         bounce = self._bounce.get(expected_bytes)
-        rc, got = self.store.fetch(dkey, [(AKEY_DATA, bounce, expected_bytes)])
+        rc, got = self._store_fetch_home(
+            dkey, [(AKEY_DATA, bounce, expected_bytes)], single=False, bucket=bucket
+        )
         if rc != 0:
             return False, None           # bounce may still be written by a zombie
         if not got or got[0] != expected_bytes:
@@ -271,7 +355,7 @@ class GuardedKV:
         self._bounce.put(bounce)
         return True, out
 
-    def remove(self, path: str) -> bool:
+    def remove(self, path: Union[str, bytes]) -> bool:
         try:
             self._obj.punch(self._dkey(path))
         except Dropped:
