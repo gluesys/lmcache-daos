@@ -2806,6 +2806,85 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         st_ov_after_down.close()
         st_ov.close()
 
+        # (E) Backward compatibility with legacy 24 + 16*K .prep records:
+        # seeding every representative bucket with COMMIT epoch 1 and a legacy
+        # 24B PREPARE must allow a restarted instance to load guard_epoch == 1,
+        # hit epoch-1 pages, and commit epoch 2 in the new 32B format on clear().
+        # A legacy 40B (24 + 16) PREPARE carrying an un-aborted pending attempt
+        # must also preserve that pending attempt when another rank is blocked.
+        store_leg = FakeGuardedStore(punch_hold=False)
+        st_leg0 = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_leg)
+        )
+        st_leg0._evict_loop = lambda: None
+        st_leg0.register_mem_pool_host(pool)
+        st_leg0.clear()
+        self.assertEqual(st_leg0.report_stats()["guard_epoch"], 1)
+        leg_buckets = st_leg0._guarded_rank_buckets()
+        self.assertEqual(len(leg_buckets), 2)
+        leg_r1 = store_leg.placement.rank(leg_buckets[1])
+        leg_ep1_key = "legacy_ep1_k0"
+        pool.data[0].fill_(4.25)
+        self.assertEqual(
+            st_leg0.batch_set_v1([leg_ep1_key], torch.arange(0, 4, dtype=torch.int64)),
+            [True],
+        )
+        leg_epoch_path = st_leg0._ns_epoch_path
+        leg_prep_path = st_leg0._guarded_prep_path(leg_epoch_path)
+        st_leg0.close()
+
+        leg_kv = GuardedKV(store_leg)
+        legacy_24 = (1).to_bytes(8, "little") + (777).to_bytes(8, "little") + (1).to_bytes(8, "little")
+        for b in leg_buckets:
+            self.assertTrue(leg_kv.put_bytes(leg_epoch_path, (1).to_bytes(8, "little"), bucket=b))
+            self.assertTrue(leg_kv.put_bytes(leg_prep_path, legacy_24, bucket=b))
+
+        st_leg = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_leg)
+        )
+        st_leg._evict_loop = lambda: None
+        st_leg.register_mem_pool_host(pool)
+        self.assertTrue(st_leg._ns_epoch_loaded)
+        self.assertEqual(st_leg.report_stats()["guard_epoch"], 1)
+        self.assertEqual(st_leg.batch_exists([leg_ep1_key]), 1)
+
+        st_leg.clear()
+        self.assertEqual(st_leg.report_stats()["guard_epoch"], 2)
+        for b in leg_buckets:
+            ok_p, raw_p = leg_kv.get_bytes(leg_prep_path, 32, max_bytes=2080, bucket=b)
+            self.assertTrue(ok_p)
+            assert raw_p is not None
+            self.assertEqual(len(raw_p), 32)
+            self.assertEqual(int.from_bytes(raw_p[:8], "little"), 2)
+        st_leg.close()
+
+        # Legacy 40B (24B header + 16B pending item) preserves pending attempts
+        # across partial outages even when the latest prepared attempt is aborted.
+        legacy_40 = (
+            (4).to_bytes(8, "little")
+            + (888).to_bytes(8, "little")
+            + (2).to_bytes(8, "little")
+            + (3).to_bytes(8, "little")
+            + (999).to_bytes(8, "little")
+        )
+        self.assertTrue(leg_kv.put_bytes(leg_prep_path, legacy_40, bucket=leg_buckets[0]))
+        self.assertTrue(
+            leg_kv.put_bytes(
+                DaosHiCacheStorage._guarded_abort_path(leg_epoch_path, 4, 888),
+                b"A",
+                bucket=leg_buckets[0],
+            )
+        )
+        store_leg.down_ranks.add(leg_r1)
+        st_leg_pend = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_leg)
+        )
+        st_leg_pend._evict_loop = lambda: None
+        st_leg_pend.register_mem_pool_host(pool)
+        self.assertFalse(st_leg_pend._ns_epoch_loaded)
+        st_leg_pend.close()
+        store_leg.down_ranks.discard(leg_r1)
+
     def test_rank_guard_config_validation(self):
         dfs = FakeDfs()
         for bad_extra in (

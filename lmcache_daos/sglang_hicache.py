@@ -119,6 +119,8 @@ _EPOCH_COMMIT_LEN = _EPOCH_COMMIT_STRUCT.size
 # rank, while still allowing a definitively aborted Phase-2 attempt to unblock
 # healthy ranks once its persistent ABORT tombstone is recorded and never
 # blocking clear() even past the inline pending limit.
+_EPOCH_PREP_LEGACY_HDR_STRUCT = struct.Struct("<QQQ")
+_EPOCH_PREP_LEGACY_HDR_LEN = _EPOCH_PREP_LEGACY_HDR_STRUCT.size
 _EPOCH_PREP_HDR_STRUCT = struct.Struct("<QQQQ")
 _EPOCH_PREP_HDR_LEN = _EPOCH_PREP_HDR_STRUCT.size
 _EPOCH_PREP_ITEM_STRUCT = struct.Struct("<QQ")
@@ -711,15 +713,23 @@ class DaosHiCacheStorage(HiCacheStorage):
     ) -> Tuple[bool, int, int, int, int, List[Tuple[int, int]]]:
         if raw is None:
             return True, 0, 0, 0, 0, []
-        if len(raw) < _EPOCH_PREP_HDR_LEN:
+        n = len(raw)
+        if n < _EPOCH_PREP_LEGACY_HDR_LEN:
             return False, 0, 0, 0, 0, []
-        rem = len(raw) - _EPOCH_PREP_HDR_LEN
-        if rem % _EPOCH_PREP_ITEM_LEN != 0:
+        if (
+            n >= _EPOCH_PREP_HDR_LEN
+            and (n - _EPOCH_PREP_HDR_LEN) % _EPOCH_PREP_ITEM_LEN == 0
+        ):
+            p, aid, cfloor, overflow_chunks = _EPOCH_PREP_HDR_STRUCT.unpack_from(raw, 0)
+            off = _EPOCH_PREP_HDR_LEN
+        elif (n - _EPOCH_PREP_LEGACY_HDR_LEN) % _EPOCH_PREP_ITEM_LEN == 0:
+            p, aid, cfloor = _EPOCH_PREP_LEGACY_HDR_STRUCT.unpack_from(raw, 0)
+            overflow_chunks = 0
+            off = _EPOCH_PREP_LEGACY_HDR_LEN
+        else:
             return False, 0, 0, 0, 0, []
-        p, aid, cfloor, overflow_chunks = _EPOCH_PREP_HDR_STRUCT.unpack_from(raw, 0)
         pending: List[Tuple[int, int]] = []
-        off = _EPOCH_PREP_HDR_LEN
-        while off < len(raw):
+        while off < n:
             pe, paid = _EPOCH_PREP_ITEM_STRUCT.unpack_from(raw, off)
             if pe > 0:
                 pending.append((pe, paid))
@@ -920,7 +930,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                         continue
                     ok_p, raw_p = get_bytes(
                         prep_path,
-                        _EPOCH_PREP_HDR_LEN,
+                        _EPOCH_PREP_LEGACY_HDR_LEN,
                         max_bytes=_EPOCH_PREP_MAX_LEN,
                         bucket=b,
                     )
