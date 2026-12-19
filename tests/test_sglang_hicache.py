@@ -2113,25 +2113,110 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         self.assertTrue(st1.report_stats()["guard_epoch_repair_pending"])
         self.assertEqual(st1.batch_exists(["pw0", "pw1"]), 0)
 
-        st3 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
-        st3._evict_loop = lambda: None
-        st3.register_mem_pool_host(pool)
-        self.assertEqual(st3.report_stats()["guard_epoch"], committed_ep)
-        self.assertEqual(st3.batch_exists(["pw0", "pw1"]), 0)
-        self.assertFalse(st3.report_stats()["guard_epoch_repair_pending"])
+        # Write a new page on rank 1 at committed_ep before any repair occurs, then
+        # cut off rank 0 (the ONLY rank holding committed_ep): a restarted instance
+        # sees prepared > committed on rank 1 with rank 0 unreachable, so it must hold
+        # I/O instead of locking onto stale epoch 0, and hit the new page once rank 0
+        # recovers.
+        rank0 = store.placement.rank(rep_buckets[0])
+        rank1 = store.placement.rank(rep_buckets[1])
+        r1_key = ""
+        kidx = 0
+        while not r1_key:
+            cand = f"p2_r1_{kidx}"
+            kidx += 1
+            dk = st1._guarded_entry_dkey(st1._ns_tag, committed_ep, cand)
+            if store.placement.rank(store.placement.bucket(dk)) == rank1:
+                r1_key = cand
+        pool.data[2].fill_(6.25)
+        self.assertEqual(
+            st1.batch_set_v1([r1_key], torch.arange(8, 12, dtype=torch.int64)),
+            [True],
+        )
+
+        store.down_ranks.add(rank0)
+        st_indoubt = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
+        st_indoubt._evict_loop = lambda: None
+        st_indoubt.register_mem_pool_host(pool)
+        self.assertFalse(st_indoubt._ns_epoch_loaded)
+        self.assertEqual(
+            st_indoubt.batch_set_v1(["stale_w"], torch.arange(12, 16, dtype=torch.int64)),
+            [False],
+        )
+        self.assertEqual(st_indoubt.batch_exists([r1_key]), 0)
+        store.down_ranks.discard(rank0)
+
+        # Once rank 0 recovers, st_indoubt syncs to committed_ep, repairs rank 1,
+        # and hits r1_key written by st1.
+        self.assertEqual(st_indoubt.batch_exists([r1_key]), 1)
+        self.assertEqual(st_indoubt.report_stats()["guard_epoch"], committed_ep)
+        self.assertFalse(st_indoubt.report_stats()["guard_epoch_repair_pending"])
         for dk in old_dkeys:
             self.assertFalse(store.has_dkey(dk))
-        st3.close()
-        st1.close()
+        st_indoubt.close()
 
         # Verify bucket 1 was repaired to committed_ep even when bucket 0's rank is down.
-        rank0 = store.placement.rank(rep_buckets[0])
         store.down_ranks.add(rank0)
         st4 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
         st4._evict_loop = lambda: None
         st4.register_mem_pool_host(pool)
         self.assertEqual(st4.report_stats()["guard_epoch"], committed_ep)
         st4.close()
+        store.down_ranks.discard(rank0)
+
+        # Interleaving test: trigger another Phase-2 partial commit so repair is pending,
+        # pause repair inside update_bucket on rep_buckets[1], and run a concurrent
+        # clear(). Serialization via (_evict_lock, _reap_lock) must guarantee both
+        # replicas end at the subsequent epoch without repair overwriting it.
+        b1_writes[0] = 0
+        store.update_bucket = _fail_phase2_second_bucket  # type: ignore[assignment]
+        st1.clear()
+        store.update_bucket = orig_update_bucket  # type: ignore[assignment]
+        mid_ep = st1.report_stats()["guard_epoch"]
+        self.assertGreater(mid_ep, committed_ep)
+        self.assertTrue(st1.report_stats()["guard_epoch_repair_pending"])
+
+        repair_entered = threading.Event()
+        release_repair = threading.Event()
+
+        def _barrier_repair_update(b: int, dkey: bytes, items, single=False) -> int:
+            if (
+                threading.current_thread().name == "epoch-repair"
+                and b == rep_buckets[1]
+            ):
+                repair_entered.set()
+                if not release_repair.wait(timeout=5.0):
+                    raise TimeoutError("release_repair not set")
+            return orig_update_bucket(b, dkey, items, single=single)
+
+        store.update_bucket = _barrier_repair_update  # type: ignore[assignment]
+        t_repair = threading.Thread(
+            target=st1.repair_guarded_epoch_now, name="epoch-repair"
+        )
+        t_clear = threading.Thread(target=st1.clear, name="subsequent-clear")
+        t_repair.start()
+        self.assertTrue(repair_entered.wait(timeout=5.0))
+        t_clear.start()
+        time.sleep(0.02)
+        release_repair.set()
+        t_repair.join(timeout=5.0)
+        t_clear.join(timeout=5.0)
+        store.update_bucket = orig_update_bucket  # type: ignore[assignment]
+        self.assertFalse(t_repair.is_alive())
+        self.assertFalse(t_clear.is_alive())
+
+        final_ep = st1.report_stats()["guard_epoch"]
+        self.assertGreater(final_ep, mid_ep)
+        inspector = GuardedKV(store)
+        for b in rep_buckets:
+            ok, raw = inspector.get_bytes(st1._ns_epoch_path, 16, bucket=b)
+            self.assertTrue(ok)
+            self.assertIsNotNone(raw)
+            assert raw is not None
+            c = int.from_bytes(raw[:8], "little")
+            p = int.from_bytes(raw[8:16], "little")
+            self.assertEqual((c, p), (final_ep, final_ep))
+        st1.close()
 
     def test_rank_guard_config_validation(self):
         dfs = FakeDfs()

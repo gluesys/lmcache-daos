@@ -742,6 +742,12 @@ class DaosHiCacheStorage(HiCacheStorage):
                         return False, 0, 0, False
                 elif answered == 0:
                     return False, 0, 0, False
+                elif answered < len(buckets) and max_p > max_c:
+                    # An answering replica recorded a Phase-1 PREPARE for a higher
+                    # epoch while another replica is unreachable: whether Phase-2
+                    # committed on the unreachable replica is unknown, so hold I/O
+                    # and retry rather than locking onto the older epoch.
+                    return False, 0, 0, False
                 needs_repair = bool(
                     max_c > 0
                     and (
@@ -850,7 +856,7 @@ class DaosHiCacheStorage(HiCacheStorage):
         if not self._use_guarded_kv or not self._enter_dfs_user():
             return False
         try:
-            with self._reap_lock:
+            with self._evict_lock, self._reap_lock:
                 store = self._guarded_store()
                 put_bytes = getattr(self._dfs, "put_bytes", None)
                 get_bytes = getattr(self._dfs, "get_bytes", None)
@@ -874,7 +880,9 @@ class DaosHiCacheStorage(HiCacheStorage):
                     with self._lock:
                         self._epoch_repair_pending = False
                     return True
-                all_synced = True
+                readings: Dict[int, Tuple[int, int]] = {}
+                all_read = True
+                max_seen_c = target_c
                 for b in buckets:
                     if self._closed or self._stop_event.is_set():
                         return False
@@ -884,12 +892,23 @@ class DaosHiCacheStorage(HiCacheStorage):
                         logger.warning("daos epoch repair read failed: %s", e)
                         with self._lock:
                             self._stats["errors"] += 1
-                        all_synced = False
+                        all_read = False
                         continue
                     if not ok:
-                        all_synced = False
+                        all_read = False
                         continue
                     c, p = (0, 0) if raw is None else _EPOCH_RECORD_STRUCT.unpack(raw)
+                    readings[b] = (c, p)
+                    if c > max_seen_c:
+                        max_seen_c = c
+                if max_seen_c > target_c:
+                    # Another instance already committed a newer epoch; never
+                    # overwrite replicas with an older committed value.
+                    target_c = max_seen_c
+                all_synced = all_read
+                for b, (c, p) in readings.items():
+                    if self._closed or self._stop_event.is_set():
+                        return False
                     if c >= target_c:
                         continue
                     repaired = _EPOCH_RECORD_STRUCT.pack(target_c, max(target_c, p))
@@ -905,7 +924,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                         all_synced = False
                 if all_synced:
                     with self._lock:
-                        if not self._closed and self._ns_epoch == target_c:
+                        if not self._closed and self._ns_epoch <= target_c:
                             self._epoch_repair_pending = False
                 return all_synced
         finally:
@@ -2536,7 +2555,7 @@ class DaosHiCacheStorage(HiCacheStorage):
         self, ns_gen: int, ns_base: str, epoch_path: str, cap: Any
     ) -> bool:
         """Persist the next namespace epoch across every rank via 2-phase commit."""
-        with self._evict_lock:
+        with self._evict_lock, self._reap_lock:
             with self._lock:
                 if (
                     self._closed
