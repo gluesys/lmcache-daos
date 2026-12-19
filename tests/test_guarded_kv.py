@@ -217,9 +217,85 @@ def multi_segment_scatter_gather():
        and kv.read_segments("/empty", [(0, 0)]))
 
 
+def relocator_budget_boundary():
+    """Single atomic update lets a page that reaches the exact relocation budget
+    commit both payload and length, while the next page is rejected."""
+    pl = G.BucketPlacement(16, lambda b: b % 2)
+    br = G.Breaker(threshold=1, max_open_secs=60.0)
+    br.miss(0)                               # rank 0 is down; rank 1 is live
+    rl = G.Relocator(pl, br, budget=64)
+
+    class RelocatingDictStore(DictStore):
+        def __init__(self):
+            super().__init__()
+            self.buckets = {}
+
+        def _bucket_fetch(self, b, dkey, items):
+            if br.state(pl.rank(b)) != G.CLOSED:
+                return G.SKIPPED, None
+            got = []
+            for ak, buf, n in items:
+                v = self.buckets.get((b, dkey, ak))
+                if v is None:
+                    got.append(0)
+                else:
+                    ctypes.memmove(buf, v, min(n, len(v)))
+                    got.append(min(n, len(v)))
+            return 0, got
+
+        def _bucket_update(self, b, dkey, items):
+            if br.state(pl.rank(b)) != G.CLOSED:
+                return G.SKIPPED
+            for ak, buf, n in items:
+                self.buckets[(b, dkey, ak)] = ctypes.string_at(buf, n)
+            return 0
+
+        def fetch(self, dkey, items, single=False, on_reap=None):
+            return rl.fetch(dkey, lambda b: self._bucket_fetch(b, dkey, items))
+
+        def update(self, dkey, items, single=False):
+            return rl.update(
+                dkey,
+                lambda b: self._bucket_update(b, dkey, items),
+                sum(int(x[2]) for x in items),
+            )
+
+    st = RelocatingDictStore()
+    kv = GuardedKV(st)
+
+    # Pick two keys whose home rank is down rank 0.
+    r0_paths = []
+    i = 0
+    while len(r0_paths) < 2:
+        p = "/reloc_%d" % i
+        i += 1
+        if pl.rank(pl.bucket(kv._dkey(p))) == 0:
+            r0_paths.append(p)
+
+    s0 = ctypes.create_string_buffer(b"P" * 40, 40)
+    s1 = ctypes.create_string_buffer(b"Q" * 24, 24)
+    d0 = ctypes.create_string_buffer(40)
+    d1 = ctypes.create_string_buffer(24)
+    src_segs = [(ctypes.addressof(s0), 40), (ctypes.addressof(s1), 24)]
+    dst_segs = [(ctypes.addressof(d0), 40), (ctypes.addressof(d1), 24)]
+
+    # Page 1 size == budget (64 B): must commit payload + length atomically.
+    ok1 = kv.write_segments(r0_paths[0], src_segs)
+    ck("reloc: boundary page commits payload and length",
+       ok1 and kv.stat_size(r0_paths[0]) == 64)
+    ck("reloc: boundary page reads back full bytes",
+       kv.read_segments(r0_paths[0], dst_segs)
+       and d0.raw == b"P" * 40 and d1.raw == b"Q" * 24)
+
+    # Page 2: budget already exhausted -> rejected cleanly without partial write.
+    ok2 = kv.write_segments(r0_paths[1], src_segs)
+    ck("reloc: next page after budget exhaustion is rejected",
+       (not ok2) and kv.stat_size(r0_paths[1]) is None)
+
+
 def main():
     for t in (roundtrip, uncommitted_is_absent, l1_buffers_never_reach_daos, dead_rank,
-              bounce_reuse, multi_segment_scatter_gather):
+              bounce_reuse, multi_segment_scatter_gather, relocator_budget_boundary):
         print(t.__name__)
         t()
     print("FAIL" if fails else "OK", "(%d failed)" % fails)

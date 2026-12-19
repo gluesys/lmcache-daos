@@ -39,7 +39,7 @@ import ctypes
 import ctypes.util
 import errno
 import os
-from typing import List, Optional, Sequence, Tuple
+from typing import List, Optional, Sequence, Tuple, Union
 
 from .dfs_binding import DIov, DSgList, DaosError
 
@@ -199,20 +199,33 @@ def build_sgl(buf, nbytes: int):
     return sgl, iov
 
 
-def build_vectors(items: Sequence[Tuple[bytes, object, int]], single: bool = False):
+def build_vectors(
+    items: Sequence[Tuple[bytes, object, int]],
+    single: Union[bool, Sequence[bool]] = False,
+):
     """Build parallel iod/sgl arrays for several akeys under one dkey.
 
     ``items`` is a sequence of (akey, buffer, nbytes). This is the call that
     makes folding possible: 40 layers become 40 iods in one RPC instead of 40
-    RPCs. Everything the arrays point into is returned in ``keepalive`` and must
-    outlive the transfer.
+    RPCs. ``single`` may be a bool applied to every item or a per-item sequence
+    of bools (e.g. an array payload and a single-value length akey in one atomic
+    update). Everything the arrays point into is returned in ``keepalive`` and
+    must outlive the transfer.
     """
     n = len(items)
+    if isinstance(single, bool):
+        singles: Sequence[bool] = (single,) * n
+    else:
+        if len(single) != n:
+            raise ValueError(
+                f"single flags length ({len(single)}) must match items length ({n})"
+            )
+        singles = single
     iods = (DaosIod * n)()
     sgls = (DSgList * n)()
     keepalive: List[object] = []
     for i, (akey, buf, nbytes) in enumerate(items):
-        iod, recx, akey_buf = build_iod(akey, nbytes, single=single)
+        iod, recx, akey_buf = build_iod(akey, nbytes, single=singles[i])
         sgl, iov = build_sgl(buf, nbytes)
         iods[i] = iod
         sgls[i] = sgl
@@ -378,7 +391,7 @@ class ObjSys:
 
     # -- I/O ---------------------------------------------------------------
     def update(self, dkey: bytes, items: Sequence[Tuple[bytes, object, int]],
-               single: bool = False) -> None:
+               single: Union[bool, Sequence[bool]] = False) -> None:
         """Write several akeys under one dkey in one RPC.
 
         This is the folding call: 40 layers go in one round trip instead of 40.
@@ -391,7 +404,7 @@ class ObjSys:
         del keep, dk_buf
 
     def fetch(self, dkey: bytes, items: Sequence[Tuple[bytes, object, int]],
-              single: bool = False) -> List[int]:
+              single: Union[bool, Sequence[bool]] = False) -> List[int]:
         """Read several akeys under one dkey in one RPC.
 
         Returns the bytes DAOS actually produced per akey, 0 meaning the akey

@@ -10,9 +10,11 @@ the adapter gets the deadline, zombie pool and per-rank breaker of the
 in-process connector (``DAOS_RANK_GUARD=1``) without its own code changing.
 
 Layout: one key is one dkey (sha256 of the adapter's object name) with two
-akeys -- the payload, and its length as 8 bytes written after it. The length
-is the commit record, as the metadata akey is in serde_v3: a payload without
-it reads as absent, so a put cut off between the two calls is a miss.
+akeys -- the payload (array) and its length as 8 bytes (single-value) written
+together in one atomic ``daos_obj_update`` call. The length gates reads, so an
+object without it reads as absent, and submitting both akeys in one call ensures
+a single relocation budget decision and no orphaned payload when the budget is
+reached.
 
 Both directions go through a private buffer. In MP mode the MemoryObj is
 L1's, and L1 reuses it as soon as the task reports back. A request past its
@@ -114,25 +116,39 @@ class GuardedKV:
     def close_obj(self, h) -> None:
         return None
 
+    def _commit_copy(
+        self, dkey: bytes, copy: Optional[ctypes.Array], total: int
+    ) -> bool:
+        """Atomically publish payload (if ``total > 0``) and 8-byte length in one update."""
+        size = (ctypes.c_char * 8).from_buffer_copy(total.to_bytes(8, "little"))
+        if total > 0:
+            assert copy is not None
+            items = [(AKEY_DATA, copy, total), (AKEY_LEN, size, 8)]
+            single = (False, True)
+        else:
+            items = [(AKEY_LEN, size, 8)]
+            single = True
+        try:
+            self._obj.update(dkey, items, single=single)
+        except Dropped:
+            return False                 # copy may still be read by a zombie
+        if copy is not None:
+            self._bounce.put(copy)
+        return True
+
     def write_obj_from(self, h: str, offset: int, length: int, src) -> int:
         """Store ``length`` bytes. Returns ``length``, or 0 when the put was
         dropped (the adapter then counts the key as failed)."""
         if offset != 0:
             raise ValueError("GuardedKV stores whole objects only")
+        if length < 0:
+            raise ValueError(f"negative length: {length}")
         dkey = self._dkey(h)
-        copy = self._bounce.get(length)
-        ctypes.memmove(copy, src, length)
-        size = (ctypes.c_char * 8).from_buffer_copy(length.to_bytes(8, "little"))
-        try:
-            self._obj.update(dkey, [(AKEY_DATA, copy, length)])
-        except Dropped:
-            return 0                     # copy may still be read by a zombie
-        self._bounce.put(copy)
-        try:
-            self._obj.update(dkey, [(AKEY_LEN, size, 8)], single=True)
-        except Dropped:
-            return 0
-        return length
+        copy = None
+        if length > 0:
+            copy = self._bounce.get(length)
+            ctypes.memmove(copy, src, length)
+        return length if self._commit_copy(dkey, copy, length) else 0
 
     def read_obj_into(self, h: str, offset: int, length: int, dest) -> int:
         """Read the committed object into ``dest``. Returns ``length`` or 0."""
@@ -155,7 +171,7 @@ class GuardedKV:
         self, path: str, segments: Sequence[Tuple[int, int]]
     ) -> bool:
         """Gather ``(ptr, nbytes)`` segments into a private bounce buffer and
-        commit atomically (payload akey then length akey).
+        commit payload and length atomically in one DAOS update.
 
         Returns ``True`` on commit, ``False`` if the put was dropped. Caller
         memory is never handed directly to DAOS.
@@ -168,7 +184,7 @@ class GuardedKV:
                 raise ValueError("null segment pointer")
             total += n
         dkey = self._dkey(path)
-        size = (ctypes.c_char * 8).from_buffer_copy(total.to_bytes(8, "little"))
+        copy = None
         if total > 0:
             copy = self._bounce.get(total)
             base_addr = ctypes.addressof(copy)
@@ -178,16 +194,7 @@ class GuardedKV:
                     continue
                 ctypes.memmove(base_addr + off, ptr, n)
                 off += n
-            try:
-                self._obj.update(dkey, [(AKEY_DATA, copy, total)])
-            except Dropped:
-                return False             # copy may still be read by a zombie
-            self._bounce.put(copy)
-        try:
-            self._obj.update(dkey, [(AKEY_LEN, size, 8)], single=True)
-        except Dropped:
-            return False
-        return True
+        return self._commit_copy(dkey, copy, total)
 
     def read_segments(
         self, path: str, segments: Sequence[Tuple[int, int]]
@@ -223,6 +230,46 @@ class GuardedKV:
             off += n
         self._bounce.put(bounce)
         return True
+
+    def put_bytes(self, path: str, data: bytes) -> bool:
+        """Atomically store a small byte blob via a private bounce buffer."""
+        n = len(data)
+        dkey = self._dkey(path)
+        copy = None
+        if n > 0:
+            copy = self._bounce.get(n)
+            ctypes.memmove(copy, data, n)
+        return self._commit_copy(dkey, copy, n)
+
+    def get_bytes(self, path: str, expected_bytes: int) -> Tuple[bool, Optional[bytes]]:
+        """Fetch a small committed blob, distinguishing absent from unreachable.
+
+        Returns ``(True, data)`` on an exact-size hit, ``(True, None)`` when
+        the store answered and the key is absent/mismatched, and
+        ``(False, None)`` when the store is not ready, timed out, or skipped.
+        """
+        if expected_bytes <= 0:
+            raise ValueError(f"expected_bytes must be > 0, got {expected_bytes}")
+        self._obj._check()
+        dkey = self._dkey(path)
+        len_buf = ctypes.create_string_buffer(8)
+        rc, got = self.store.fetch(dkey, [(AKEY_LEN, len_buf, 8)], single=True)
+        if rc != 0:
+            return False, None
+        if not got or got[0] != 8:
+            return True, None
+        if int.from_bytes(len_buf.raw, "little") != expected_bytes:
+            return True, None
+        bounce = self._bounce.get(expected_bytes)
+        rc, got = self.store.fetch(dkey, [(AKEY_DATA, bounce, expected_bytes)])
+        if rc != 0:
+            return False, None           # bounce may still be written by a zombie
+        if not got or got[0] != expected_bytes:
+            self._bounce.put(bounce)
+            return True, None
+        out = ctypes.string_at(ctypes.addressof(bounce), expected_bytes)
+        self._bounce.put(bounce)
+        return True, out
 
     def remove(self, path: str) -> bool:
         try:

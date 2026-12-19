@@ -56,7 +56,7 @@ import hashlib
 import logging
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -827,7 +827,8 @@ class S1BucketStore:
             self.error = e
             logger.exception("S1BucketStore connect failed")
 
-    def _op(self, dkey: bytes, items, single: bool, fetch: bool, on_reap=None):
+    def _op(self, dkey: bytes, items, single: Union[bool, Sequence[bool]],
+            fetch: bool, on_reap=None):
         if not self.ready.is_set():
             return NOT_READY, None
         if not fetch and self._held:
@@ -845,7 +846,8 @@ class S1BucketStore:
                                                           relocated=b != home)[0],
                          sum(int(x[2]) for x in items)), None
 
-    def _bucket_op(self, b: int, dkey: bytes, items, single: bool, fetch: bool,
+    def _bucket_op(self, b: int, dkey: bytes, items,
+                   single: Union[bool, Sequence[bool]], fetch: bool,
                    on_reap=None, relocated: bool = False):
         from . import obj_binding as ob
         if not fetch and self.space is not None:
@@ -936,7 +938,7 @@ class S1BucketStore:
         logger.info("every rank is back: ran %d of %d held punches", done, len(held))
 
     def fetch(self, dkey: bytes, items: Sequence[Tuple[bytes, object, int]],
-              single: bool = False, on_reap=None):
+              single: Union[bool, Sequence[bool]] = False, on_reap=None):
         """Returns ``(rc, got)``. Anything but rc 0 is a miss to the caller;
         ``got`` gates presence the same way ObjSys.fetch does. An aborted
         fetch still writes into its buffers when the rank returns (check 2a);
@@ -944,7 +946,7 @@ class S1BucketStore:
         return self._op(dkey, items, single, fetch=True, on_reap=on_reap)
 
     def update(self, dkey: bytes, items: Sequence[Tuple[bytes, object, int]],
-               single: bool = False):
+               single: Union[bool, Sequence[bool]] = False):
         """Returns rc. A put that is not 0 is dropped -- it is a cache."""
         return self._op(dkey, items, single, fetch=False)[0]
 
@@ -1343,7 +1345,8 @@ class GuardedObj:
             raise self.store.error
 
     def fetch(self, dkey: bytes, items: Sequence[Tuple[bytes, object, int]],
-              single: bool = False, release: Optional[Callable[[], None]] = None
+              single: Union[bool, Sequence[bool]] = False,
+              release: Optional[Callable[[], None]] = None
               ) -> List[int]:
         """``release`` frees the destination buffers. Pass it when they are not
         the caller's to keep (an allocator's): on a deadline it is deferred to
@@ -1358,7 +1361,7 @@ class GuardedObj:
         return [0] * len(items)
 
     def update(self, dkey: bytes, items: Sequence[Tuple[bytes, object, int]],
-               single: bool = False) -> None:
+               single: Union[bool, Sequence[bool]] = False) -> None:
         self._check()
         rc = self.store.update(dkey, items, single=single)
         if rc != 0:
