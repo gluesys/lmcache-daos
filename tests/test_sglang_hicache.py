@@ -50,6 +50,7 @@ from lmcache_daos.rank_guard import (  # noqa: E402
     CLOSED,
     DEADLINE,
     DER_NOSPACE,
+    DER_TIMEDOUT,
     NOT_READY,
     Breaker,
     BucketPlacement,
@@ -2256,7 +2257,7 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         prep_path = st1._guarded_prep_path(st1._ns_epoch_path)
         for b in rep_buckets:
             ok_c, raw_c = inspector.get_bytes(st1._ns_epoch_path, 8, bucket=b)
-            ok_p, raw_p = inspector.get_bytes(prep_path, 24, bucket=b)
+            ok_p, raw_p = inspector.get_bytes(prep_path, 32, max_bytes=2080, bucket=b)
             self.assertTrue(ok_c and ok_p)
             self.assertIsNotNone(raw_c)
             self.assertIsNotNone(raw_p)
@@ -2346,7 +2347,7 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         for b in race_buckets:
             ok_c, raw_c = race_inspector.get_bytes(st_b._ns_epoch_path, 8, bucket=b)
             ok_p, raw_p = race_inspector.get_bytes(
-                race_prep_path, 24, max_bytes=2072, bucket=b
+                race_prep_path, 32, max_bytes=2080, bucket=b
             )
             self.assertTrue(ok_c and ok_p)
             assert raw_c is not None and raw_p is not None
@@ -2411,7 +2412,7 @@ class TestDaosHiCacheStorage(unittest.TestCase):
             if (
                 b == lag_buckets[1]
                 and dkey == lag_prep_dkey
-                and len(payload) == 24
+                and len(payload) >= 32
                 and int.from_bytes(payload[:8], "little") == 2
             ):
                 lag_deadlines.append((b, "prep", 2))
@@ -2467,7 +2468,7 @@ class TestDaosHiCacheStorage(unittest.TestCase):
             st_lag2._ns_epoch_path, 8, bucket=lag_buckets[0]
         )
         ok_p0, raw_p0 = lag_inspector.get_bytes(
-            lag_prep_path, 24, bucket=lag_buckets[0]
+            lag_prep_path, 32, max_bytes=2080, bucket=lag_buckets[0]
         )
         self.assertTrue(ok_c0 and ok_p0)
         self.assertIsNone(raw_c0)
@@ -2573,7 +2574,7 @@ class TestDaosHiCacheStorage(unittest.TestCase):
             if (
                 b == uc_buckets[1]
                 and dkey == uc_prep_dkey
-                and len(payload) >= 24
+                and len(payload) >= 32
                 and int.from_bytes(payload[:8], "little") == 2
             ):
                 return DEADLINE
@@ -2659,7 +2660,7 @@ class TestDaosHiCacheStorage(unittest.TestCase):
                 if (
                     b == z_buckets[1]
                     and dkey == z_prep_dkey
-                    and len(payload) >= 24
+                    and len(payload) >= 32
                     and int.from_bytes(payload[:8], "little") == 2
                 ):
                     return DEADLINE
@@ -2708,6 +2709,102 @@ class TestDaosHiCacheStorage(unittest.TestCase):
                 self.assertEqual(st_z_after.batch_exists([z_r0_key]), 1)
             st_z_after.close()
             st_z.close()
+
+        # (D) Overflow pending-history boundary (> 128 un-aborted attempts):
+        # 129 consecutive clear() calls whose Phase-1 PREPARE succeeds and
+        # Phase-2 COMMIT fails with DER_TIMEDOUT (UNREACHABLE, never aborted)
+        # must preserve every pending attempt across overflow chunks, keep
+        # partial restarts blocked while unresolved, and still allow the next
+        # clear() to advance guard_epoch once ranks normalize so previously
+        # stored untracked epoch-0 keys become misses on restart.
+        store_ov = FakeGuardedStore(punch_hold=False)
+        st_ov0 = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_ov)
+        )
+        st_ov0._evict_loop = lambda: None
+        st_ov0.register_mem_pool_host(pool)
+        ov_buckets = st_ov0._guarded_rank_buckets()
+        self.assertEqual(len(ov_buckets), 2)
+        ov_r0 = store_ov.placement.rank(ov_buckets[0])
+        ov_r1 = store_ov.placement.rank(ov_buckets[1])
+        ov_r0_key = ""
+        ovidx = 0
+        while not ov_r0_key:
+            cand = f"ov_r0_{ovidx}"
+            ovidx += 1
+            dk = st_ov0._guarded_entry_dkey(st_ov0._ns_tag, 0, cand)
+            if store_ov.placement.rank(store_ov.placement.bucket(dk)) == ov_r0:
+                ov_r0_key = cand
+        pool.data[0].fill_(5.5)
+        self.assertEqual(
+            st_ov0.batch_set_v1([ov_r0_key], torch.arange(0, 4, dtype=torch.int64)),
+            [True],
+        )
+        st_ov0.close()
+
+        st_ov = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_ov)
+        )
+        st_ov._evict_loop = lambda: None
+        st_ov.register_mem_pool_host(pool)
+        ov_commit_dkey = GuardedKV._dkey(st_ov._ns_epoch_path)
+        orig_ov_update = store_ov.update_bucket
+
+        def _fail_commit_unreachable(
+            b: int, dkey: bytes, items, single=False, on_reap=None
+        ):
+            if dkey == ov_commit_dkey:
+                return DER_TIMEDOUT
+            return orig_ov_update(b, dkey, items, single=single, on_reap=on_reap)
+
+        store_ov.update_bucket = _fail_commit_unreachable  # type: ignore[assignment]
+        # 130 failed commits: #129 fills the 128-item inline body, #130 spills
+        # into overflow chunk 1 (writing overflow), and #131 reads overflow back.
+        for _ in range(130):
+            st_ov.clear()
+        self.assertEqual(st_ov.report_stats()["guard_epoch"], 0)
+
+        # At 130 unresolved attempts (spanning inline + overflow chunk),
+        # blocking rank 1 still holds I/O on restart.
+        store_ov.down_ranks.add(ov_r1)
+        st_ov_blocked = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_ov)
+        )
+        st_ov_blocked._evict_loop = lambda: None
+        st_ov_blocked.register_mem_pool_host(pool)
+        self.assertFalse(st_ov_blocked._ns_epoch_loaded)
+        st_ov_blocked.close()
+        store_ov.down_ranks.discard(ov_r1)
+
+        # Normalize buckets: next clear() reads the overflow chunk, spills the
+        # updated pending history into a fresh overflow chunk, and commits 131.
+        store_ov.update_bucket = orig_ov_update  # type: ignore[assignment]
+        st_ov.clear()
+        self.assertEqual(st_ov.report_stats()["guard_epoch"], 131)
+
+        # Restarted instance adopts epoch 131 and misses the untracked epoch-0 key
+        # (both with all ranks healthy and with rank 1 blocked).
+        st_ov_after = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_ov)
+        )
+        st_ov_after._evict_loop = lambda: None
+        st_ov_after.register_mem_pool_host(pool)
+        self.assertTrue(st_ov_after._ns_epoch_loaded)
+        self.assertEqual(st_ov_after.report_stats()["guard_epoch"], 131)
+        self.assertEqual(st_ov_after.batch_exists([ov_r0_key]), 0)
+        st_ov_after.close()
+
+        store_ov.down_ranks.add(ov_r1)
+        st_ov_after_down = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_ov)
+        )
+        st_ov_after_down._evict_loop = lambda: None
+        st_ov_after_down.register_mem_pool_host(pool)
+        self.assertTrue(st_ov_after_down._ns_epoch_loaded)
+        self.assertEqual(st_ov_after_down.report_stats()["guard_epoch"], 131)
+        self.assertEqual(st_ov_after_down.batch_exists([ov_r0_key]), 0)
+        st_ov_after_down.close()
+        st_ov.close()
 
     def test_rank_guard_config_validation(self):
         dfs = FakeDfs()

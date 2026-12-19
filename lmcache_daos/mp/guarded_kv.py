@@ -353,15 +353,16 @@ class GuardedKV:
         max_bytes: Optional[int] = None,
     ) -> Tuple[bool, Optional[bytes]]:
         """Fetch a small committed blob directly from its home (or given)
-        bucket without relocation, distinguishing absent from unreachable.
+        bucket without relocation in one atomic mixed fetch.
 
         When ``max_bytes`` is None, requires an exact length match against
         ``expected_bytes``; otherwise accepts any length in
         ``[expected_bytes, max_bytes]``.
 
-        Returns ``(True, data)`` on a hit, ``(True, None)`` when the bucket
-        answered and the key is absent/out-of-range, and ``(False, None)``
-        when the store is not ready, timed out, or skipped.
+        Returns ``(True, data)`` on a consistent hit, ``(True, None)`` when the
+        bucket answered and the key is absent, and ``(False, None)`` when the
+        store is not ready, timed out, skipped, or returned an inconsistent or
+        out-of-range record.
         """
         if expected_bytes <= 0:
             raise ValueError(f"expected_bytes must be > 0, got {expected_bytes}")
@@ -372,26 +373,30 @@ class GuardedKV:
             )
         self._obj._check()
         dkey = self._dkey(path)
+        bounce = self._bounce.get(hi)
         len_buf = ctypes.create_string_buffer(8)
         rc, got = self._store_fetch_home(
-            dkey, [(AKEY_LEN, len_buf, 8)], single=True, bucket=bucket
-        )
-        if rc != 0:
-            return False, None
-        if not got or got[0] != 8:
-            return True, None
-        size = int.from_bytes(len_buf.raw, "little")
-        if size < expected_bytes or size > hi:
-            return True, None
-        bounce = self._bounce.get(size)
-        rc, got = self._store_fetch_home(
-            dkey, [(AKEY_DATA, bounce, size)], single=False, bucket=bucket
+            dkey,
+            [(AKEY_DATA, bounce, hi), (AKEY_LEN, len_buf, 8)],
+            single=(False, True),
+            bucket=bucket,
         )
         if rc != 0:
             return False, None           # bounce may still be written by a zombie
-        if not got or got[0] != size:
+        if not got or len(got) != 2:
+            self._bounce.put(bounce)
+            return False, None
+        got_data, got_len = got[0], got[1]
+        if got_len == 0:
             self._bounce.put(bounce)
             return True, None
+        if got_len != 8:
+            self._bounce.put(bounce)
+            return False, None
+        size = int.from_bytes(len_buf.raw, "little")
+        if size < expected_bytes or size > hi or got_data < size:
+            self._bounce.put(bounce)
+            return False, None
         out = ctypes.string_at(ctypes.addressof(bounce), size)
         self._bounce.put(bounce)
         return True, out

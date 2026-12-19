@@ -109,13 +109,17 @@ _GUARDED_DKEY_LEN = 48  # 4B magic + 12B ns_tag + 8B epoch + 24B name_hash
 _EPOCH_COMMIT_STRUCT = struct.Struct("<Q")  # committed_epoch
 _EPOCH_COMMIT_LEN = _EPOCH_COMMIT_STRUCT.size
 # <epoch_path>.prep layout:
-#   header (24B: <QQQ): (prepared_epoch, attempt_id, committed_floor)
-#   body   (16B * K: <QQ): un-aborted prior (pending_epoch, pending_attempt_id)
+#   header (32B: <QQQQ): (prepared_epoch, attempt_id, committed_floor, overflow_chunks)
+#   body   (16B * K: <QQ): up to _EPOCH_PREP_MAX_PENDING inline un-aborted prior
+#                          (pending_epoch, pending_attempt_id) entries; any
+#                          additional entries spill to immutable attempt-scoped
+#                          chunk keys <epoch_path>.pend.<attempt_id>.<chunk_idx>.
 # Separating confirmed committed_floor from attempt-identified pending prepares
 # guarantees an aborted prepare never masks a confirmed commit on an unreachable
 # rank, while still allowing a definitively aborted Phase-2 attempt to unblock
-# healthy ranks once its persistent ABORT tombstone is recorded.
-_EPOCH_PREP_HDR_STRUCT = struct.Struct("<QQQ")
+# healthy ranks once its persistent ABORT tombstone is recorded and never
+# blocking clear() even past the inline pending limit.
+_EPOCH_PREP_HDR_STRUCT = struct.Struct("<QQQQ")
 _EPOCH_PREP_HDR_LEN = _EPOCH_PREP_HDR_STRUCT.size
 _EPOCH_PREP_ITEM_STRUCT = struct.Struct("<QQ")
 _EPOCH_PREP_ITEM_LEN = _EPOCH_PREP_ITEM_STRUCT.size
@@ -123,6 +127,7 @@ _EPOCH_PREP_MAX_PENDING = 128
 _EPOCH_PREP_MAX_LEN = (
     _EPOCH_PREP_HDR_LEN + _EPOCH_PREP_MAX_PENDING * _EPOCH_PREP_ITEM_LEN
 )
+_EPOCH_OVERFLOW_MAX_LEN = _EPOCH_PREP_MAX_PENDING * _EPOCH_PREP_ITEM_LEN
 _EPOCH_ABORT_MARKER = b"A"
 
 
@@ -677,15 +682,23 @@ class DaosHiCacheStorage(HiCacheStorage):
         return f"{epoch_path}.abort.{int(epoch)}.{int(attempt_id):016x}"
 
     @staticmethod
+    def _guarded_pending_chunk_path(
+        epoch_path: str, attempt_id: int, chunk_idx: int
+    ) -> str:
+        return f"{epoch_path}.pend.{int(attempt_id):016x}.{int(chunk_idx)}"
+
+    @staticmethod
     def _pack_guarded_prep(
         prepared_epoch: int,
         attempt_id: int,
         committed_floor: int,
         pending: Sequence[Tuple[int, int]] = (),
+        *,
+        overflow_chunks: int = 0,
     ) -> bytes:
         parts = [
             _EPOCH_PREP_HDR_STRUCT.pack(
-                prepared_epoch, attempt_id, committed_floor
+                prepared_epoch, attempt_id, committed_floor, overflow_chunks
             )
         ]
         for ep, aid in pending:
@@ -695,13 +708,15 @@ class DaosHiCacheStorage(HiCacheStorage):
     @staticmethod
     def _unpack_guarded_prep(
         raw: Optional[bytes],
-    ) -> Tuple[int, int, int, List[Tuple[int, int]]]:
-        if raw is None or len(raw) < _EPOCH_PREP_HDR_LEN:
-            return 0, 0, 0, []
+    ) -> Tuple[bool, int, int, int, int, List[Tuple[int, int]]]:
+        if raw is None:
+            return True, 0, 0, 0, 0, []
+        if len(raw) < _EPOCH_PREP_HDR_LEN:
+            return False, 0, 0, 0, 0, []
         rem = len(raw) - _EPOCH_PREP_HDR_LEN
         if rem % _EPOCH_PREP_ITEM_LEN != 0:
-            return 0, 0, 0, []
-        p, aid, cfloor = _EPOCH_PREP_HDR_STRUCT.unpack_from(raw, 0)
+            return False, 0, 0, 0, 0, []
+        p, aid, cfloor, overflow_chunks = _EPOCH_PREP_HDR_STRUCT.unpack_from(raw, 0)
         pending: List[Tuple[int, int]] = []
         off = _EPOCH_PREP_HDR_LEN
         while off < len(raw):
@@ -709,7 +724,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             if pe > 0:
                 pending.append((pe, paid))
             off += _EPOCH_PREP_ITEM_LEN
-        return p, aid, cfloor, pending
+        return True, p, aid, cfloor, overflow_chunks, pending
 
     @staticmethod
     def _guarded_dir_for_epoch(ns_base: str, epoch: int) -> str:
@@ -911,10 +926,43 @@ class DaosHiCacheStorage(HiCacheStorage):
                     )
                     if not ok_p:
                         continue
+                    c = 0 if raw_c is None else _EPOCH_COMMIT_STRUCT.unpack(raw_c)[0]
+                    valid_p, p, aid, cfloor, overflow_chunks, pend = (
+                        self._unpack_guarded_prep(raw_p)
+                    )
+                    if not valid_p:
+                        continue
+                    if overflow_chunks > 0 and c < p:
+                        ov_ok = True
+                        for chunk_idx in range(1, overflow_chunks + 1):
+                            ov_path = self._guarded_pending_chunk_path(
+                                epoch_path, aid, chunk_idx
+                            )
+                            ok_ov, raw_ov = get_bytes(
+                                ov_path,
+                                _EPOCH_PREP_ITEM_LEN,
+                                max_bytes=_EPOCH_OVERFLOW_MAX_LEN,
+                                bucket=b,
+                            )
+                            if (
+                                not ok_ov
+                                or raw_ov is None
+                                or len(raw_ov) % _EPOCH_PREP_ITEM_LEN != 0
+                            ):
+                                ov_ok = False
+                                break
+                            off = 0
+                            while off < len(raw_ov):
+                                pe, paid = _EPOCH_PREP_ITEM_STRUCT.unpack_from(
+                                    raw_ov, off
+                                )
+                                if pe > 0:
+                                    pend.append((pe, paid))
+                                off += _EPOCH_PREP_ITEM_LEN
+                        if not ov_ok:
+                            continue
                     answered += 1
                     answering_buckets.append(b)
-                    c = 0 if raw_c is None else _EPOCH_COMMIT_STRUCT.unpack(raw_c)[0]
-                    p, aid, cfloor, pend = self._unpack_guarded_prep(raw_p)
                     if c > max_c:
                         max_c = c
                     if p > max_p:
@@ -1052,12 +1100,40 @@ class DaosHiCacheStorage(HiCacheStorage):
                         self._stats["guard_dropped"] += 1
                     return None, False
                 attempt_id = (uuid.uuid4().int & ((1 << 64) - 1)) or 1
+                inline_pending = pending_attempts[:_EPOCH_PREP_MAX_PENDING]
+                overflow_blobs: List[bytes] = []
+                for start in range(
+                    _EPOCH_PREP_MAX_PENDING,
+                    len(pending_attempts),
+                    _EPOCH_PREP_MAX_PENDING,
+                ):
+                    chunk = pending_attempts[start : start + _EPOCH_PREP_MAX_PENDING]
+                    overflow_blobs.append(
+                        b"".join(
+                            _EPOCH_PREP_ITEM_STRUCT.pack(ep, aid)
+                            for ep, aid in chunk
+                        )
+                    )
                 prep_data = self._pack_guarded_prep(
-                    next_epoch, attempt_id, committed_floor, pending_attempts
+                    next_epoch,
+                    attempt_id,
+                    committed_floor,
+                    inline_pending,
+                    overflow_chunks=len(overflow_blobs),
                 )
                 prepared_buckets: List[int] = []
                 for b in buckets:
-                    if not put_bytes(prep_path, prep_data, bucket=b):
+                    prep_ok = True
+                    for chunk_idx, ov_blob in enumerate(overflow_blobs, start=1):
+                        ov_path = self._guarded_pending_chunk_path(
+                            epoch_path, attempt_id, chunk_idx
+                        )
+                        if not put_bytes(ov_path, ov_blob, bucket=b):
+                            prep_ok = False
+                            break
+                    if prep_ok and not put_bytes(prep_path, prep_data, bucket=b):
+                        prep_ok = False
+                    if not prep_ok:
                         with self._lock:
                             self._stats["guard_dropped"] += 1
                         if prepared_buckets:
@@ -2926,10 +3002,6 @@ class DaosHiCacheStorage(HiCacheStorage):
             filtered_pending = tuple(
                 (ep, aid) for ep, aid in pending_attempts if ep > committed_floor
             )
-            if len(filtered_pending) > _EPOCH_PREP_MAX_PENDING:
-                with self._lock:
-                    self._stats["guard_dropped"] += 1
-                return False
             next_epoch = max(base_c, persisted_p) + 1
             committed_epoch, repair_needed = self._commit_guarded_epoch(
                 epoch_path,

@@ -403,8 +403,44 @@ def home_only_bytes_skip_relocation():
        kv.put_bytes_rc(var_path, blob) == 0)
     ck("home_bytes: get_bytes with max_bytes reads variable-length blob",
        kv.get_bytes(var_path, 24, max_bytes=64) == (True, blob))
-    ck("home_bytes: get_bytes rejects blob larger than max_bytes",
-       kv.get_bytes(var_path, 24, max_bytes=32) == (True, None))
+    ck("home_bytes: get_bytes fails closed on blob larger than max_bytes",
+       kv.get_bytes(var_path, 24, max_bytes=32) == (False, None))
+
+    # Concurrent 24B -> 40B replacement during get_bytes(): mixed single+array
+    # fetch reads length and payload in ONE snapshot, so a concurrent swap
+    # never returns only the first 24 bytes of the 40-byte record.
+    swap_path = "/hc/.ns_epoch.ns-swap.prep"
+    old24 = b"O" * 24
+    new40 = b"N" * 24 + b"P" * 16
+    ck("home_bytes: seed 24B record", kv.put_bytes(swap_path, old24))
+    swap_dk = kv._dkey(swap_path)
+    swap_b = pl.bucket(swap_dk)
+    orig_fetch_home = st.fetch_home
+    fetch_calls = [0]
+
+    def _swap_after_first_fetch(dkey, items, single=False, on_reap=None):
+        res = orig_fetch_home(dkey, items, single=single, on_reap=on_reap)
+        if dkey == swap_dk:
+            fetch_calls[0] += 1
+            if fetch_calls[0] == 1:
+                st.buckets[(swap_b, swap_dk, AKEY_DATA)] = new40
+                st.buckets[(swap_b, swap_dk, AKEY_LEN)] = (40).to_bytes(8, "little")
+        return res
+
+    st.fetch_home = _swap_after_first_fetch
+    r1 = kv.get_bytes(swap_path, 24, max_bytes=64)
+    r2 = kv.get_bytes(swap_path, 24, max_bytes=64)
+    st.fetch_home = orig_fetch_home
+    ck("home_bytes: 24->40 swap fetches length+payload in one call",
+       fetch_calls[0] == 2 and r1 == (True, old24) and r2 == (True, new40)
+       and r1 != (True, new40[:24]) and r2 != (True, new40[:24]))
+
+    # Torn/truncated payload (declared 40B, only 24B payload) fails closed.
+    st.buckets[(swap_b, swap_dk, AKEY_DATA)] = new40[:24]
+    st.buckets[(swap_b, swap_dk, AKEY_LEN)] = (40).to_bytes(8, "little")
+    ck("home_bytes: truncated variable payload returns (False, None)",
+       kv.get_bytes(swap_path, 24, max_bytes=64) == (False, None))
+
     br.miss(pl.rank(pl.bucket(kv._dkey(var_path))))
     ck("home_bytes: put_bytes_rc returns SKIPPED when home rank is open",
        kv.put_bytes_rc(var_path, blob) == G.SKIPPED)
