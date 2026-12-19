@@ -108,11 +108,23 @@ class DfsBackend(Backend):
     def put(self, kid, size, buf):
         h = self._h()
         src = (ctypes.c_char * size).from_buffer(buf)
-        obj = h.open_rdwr_create(self._path(kid, size))
+        path = self._path(kid, size)
+        obj = h.open_rdwr_create(path)
         try:
-            return h.write_obj_from(obj, 0, size, src) == size
-        finally:
-            h.close_obj(obj)
+            try:
+                return h.write_obj_from(obj, 0, size, src) == size
+            finally:
+                h.close_obj(obj)
+        except Exception:
+            # A write that failed part-way (ENOSPC) can leave the object at
+            # full length with zero-filled chunks. Left there, a later run on
+            # this root adopts it and reports it as corrupt -- a finding of
+            # the harness, not of the storage. The adapter clears these too.
+            try:
+                h.remove(path)
+            except Exception:
+                pass
+            raise
 
     def get(self, kid, size, buf=None):
         from lmcache_daos.dfs_binding import DaosError
