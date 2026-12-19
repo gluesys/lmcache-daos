@@ -74,6 +74,7 @@ class FakeGuardedStore:
         self.down_ranks: Set[int] = set()
         self.seen: List[int] = []
         self.parked: List[object] = []
+        self.held: Set[bytes] = set()
         self.punch_calls: int = 0
         self.closed = False
 
@@ -130,6 +131,11 @@ class FakeGuardedStore:
             return NOT_READY
         with self._lock:
             self.punch_calls += 1
+            if self.holding():
+                # Mirror S1BucketStore.punch(): queues into _held and returns 0
+                # without deleting from live ranks while a rank is down.
+                self.held.add(dkey)
+                return 0
             if self._is_rank_down(dkey):
                 return DEADLINE
             for k in [k for k in self._data if k[0] == dkey]:
@@ -1773,17 +1779,15 @@ class TestDaosHiCacheStorage(unittest.TestCase):
             gkv = GuardedKV(store)
             self.assertFalse(hasattr(gkv, "iterdir"))
             pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct")
-            cfg = _make_cfg(
-                extra_config={
-                    "pool": "p",
-                    "container": "c",
-                    "root": "/hc",
-                    "workers": 2,
-                    "rank_guard": True,
-                    "max_capacity_bytes": cap_bytes,
-                }
-            )
-            st = DaosHiCacheStorage(cfg, dfs=gkv)
+            extra = {
+                "pool": "p",
+                "container": "c",
+                "root": "/hc",
+                "workers": 2,
+                "rank_guard": True,
+                "max_capacity_bytes": cap_bytes,
+            }
+            st = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=gkv)
             st._evict_loop = lambda: None
             st.register_mem_pool_host(pool)
 
@@ -1795,19 +1799,74 @@ class TestDaosHiCacheStorage(unittest.TestCase):
             )
             self.assertEqual(st.report_stats()["tracked_objects"], 2)
 
-            # Dropped punches during outage must preserve tracking so a later clear retries.
+            # 1) Dropped punches during outage must preserve tracking so a later clear retries.
             store.down = True
             st.clear()
             self.assertEqual(st.report_stats()["tracked_objects"], 2)
             self.assertEqual(st.report_stats()["guard_dropped"], 2)
             self.assertEqual(st.report_stats()["errors"], 0)
-
-            # Once healthy, clear() punches both keys cleanly without calling iterdir().
             store.down = False
+
+            # 2) Held punches (punch_hold=True with a rank breaker open -> store.holding()
+            # is True and punch() keeps live data while returning 0): clear() must NOT drop
+            # tracking or advance epoch until recovery completes real deletes.
+            store.punch_hold = True
+            for _ in range(store.breaker.threshold):
+                store.breaker.miss(1)
+            self.assertTrue(store.holding())
+            st.clear()
+            self.assertEqual(st.report_stats()["tracked_objects"], 2)
+            self.assertEqual(st.report_stats()["guard_epoch"], 0)
+            self.assertEqual(st.report_stats()["errors"], 0)
+
+            # Once healthy, clear() punches both keys cleanly without calling iterdir()
+            # and advances the persisted namespace epoch.
+            store.breaker.success(1)
+            self.assertFalse(store.holding())
             st.clear()
             self.assertEqual(st.report_stats()["tracked_objects"], 0)
+            self.assertEqual(st.report_stats()["guard_epoch"], 1)
             self.assertEqual(st.batch_exists(["cl0", "cl1"]), 0)
+
+            # 3) Restart scenario: instance 1 writes new keys and closes; a fresh instance 2
+            # sharing the same store calls clear() WITHOUT any prior batch_get/batch_set
+            # and must invalidate the previous instance's keys via persisted epoch bump.
+            self.assertEqual(
+                st.batch_set_v1(["rs0", "rs1"], torch.arange(0, 8, dtype=torch.int64)),
+                [True, True],
+            )
             st.close()
+
+            st2 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
+            st2._evict_loop = lambda: None
+            st2.register_mem_pool_host(pool)
+            self.assertEqual(st2.report_stats()["guard_epoch"], 1)
+            self.assertEqual(st2.report_stats()["tracked_objects"], 0)
+            self.assertEqual(st2.batch_exists(["rs0", "rs1"]), 2)
+            st2.clear()
+            self.assertEqual(st2.report_stats()["guard_epoch"], 2)
+            self.assertEqual(st2.batch_exists(["rs0", "rs1"]), 0)
+
+            # Keys written after clear() remain visible across another restart, including
+            # when the restarted instance starts while the store is not yet ready.
+            pool.data[2].fill_(5.5)
+            self.assertEqual(
+                st2.batch_set_v1(["rs2"], torch.arange(8, 12, dtype=torch.int64)),
+                [True],
+            )
+            st2.close()
+
+            store.ready.clear()
+            st3 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
+            st3._evict_loop = lambda: None
+            st3.register_mem_pool_host(pool)
+            self.assertEqual(st3.batch_exists(["rs0", "rs1"]), 0)
+            self.assertEqual(st3.batch_exists(["rs2"]), 0)
+            store.ready.set()
+            self.assertEqual(st3.batch_exists(["rs0", "rs1"]), 0)
+            self.assertEqual(st3.batch_exists(["rs2"]), 1)
+            self.assertEqual(st3.report_stats()["guard_epoch"], 2)
+            st3.close()
 
     def test_rank_guard_config_validation(self):
         dfs = FakeDfs()
