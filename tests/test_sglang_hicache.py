@@ -2243,15 +2243,119 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         final_ep = st1.report_stats()["guard_epoch"]
         self.assertGreater(final_ep, mid_ep)
         inspector = GuardedKV(store)
+        prep_path = st1._guarded_prep_path(st1._ns_epoch_path)
         for b in rep_buckets:
-            ok, raw = inspector.get_bytes(st1._ns_epoch_path, 16, bucket=b)
-            self.assertTrue(ok)
-            self.assertIsNotNone(raw)
-            assert raw is not None
-            c = int.from_bytes(raw[:8], "little")
-            p = int.from_bytes(raw[8:16], "little")
+            ok_c, raw_c = inspector.get_bytes(st1._ns_epoch_path, 8, bucket=b)
+            ok_p, raw_p = inspector.get_bytes(prep_path, 16, bucket=b)
+            self.assertTrue(ok_c and ok_p)
+            self.assertIsNotNone(raw_c)
+            self.assertIsNotNone(raw_p)
+            assert raw_c is not None and raw_p is not None
+            c = int.from_bytes(raw_c, "little")
+            p = int.from_bytes(raw_p[:8], "little")
             self.assertEqual((c, p), (final_ep, final_ep))
         st1.close()
+
+        # Concurrent multi-instance race: instance A prepares bucket 0 and is
+        # delayed before bucket 1's PREPARE while independent instance B runs
+        # clear() to completion and stores a new page on bucket 0's rank.
+        # Returning DEADLINE to A triggers Phase-1 ABORT, which must write only
+        # an immutable attempt-scoped tombstone and leave B's committed/prepared
+        # epoch pair intact on bucket 0 so a restarted instance still serves B's
+        # page even if rank 1 is blocked.
+        store_race = FakeGuardedStore(punch_hold=False)
+        st_a = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_race)
+        )
+        st_b = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_race)
+        )
+        st_a._evict_loop = lambda: None
+        st_b._evict_loop = lambda: None
+        st_a.register_mem_pool_host(pool)
+        st_b.register_mem_pool_host(pool)
+        race_buckets = st_a._guarded_rank_buckets()
+        self.assertEqual(len(race_buckets), 2)
+        race_r0 = store_race.placement.rank(race_buckets[0])
+        race_r1 = store_race.placement.rank(race_buckets[1])
+        race_prep_path = st_a._guarded_prep_path(st_a._ns_epoch_path)
+        race_commit_dkey = GuardedKV._dkey(st_a._ns_epoch_path)
+        race_prep_dkey = GuardedKV._dkey(race_prep_path)
+
+        orig_race_update = store_race.update_bucket
+        a_prep_b1_entered = threading.Event()
+        release_a_prep_b1 = threading.Event()
+        a_calls: List[Tuple[int, bytes]] = []
+
+        def _delay_a_second_prepare(b: int, dkey: bytes, items, single=False) -> int:
+            if threading.current_thread().name == "clear-a":
+                a_calls.append((b, dkey))
+                if b == race_buckets[1] and dkey == race_prep_dkey:
+                    a_prep_b1_entered.set()
+                    if not release_a_prep_b1.wait(timeout=5.0):
+                        raise TimeoutError("release_a_prep_b1 not set")
+                    return DEADLINE
+            return orig_race_update(b, dkey, items, single=single)
+
+        store_race.update_bucket = _delay_a_second_prepare  # type: ignore[assignment]
+        t_a = threading.Thread(target=st_a.clear, name="clear-a")
+        t_a.start()
+        self.assertTrue(a_prep_b1_entered.wait(timeout=5.0))
+
+        # Instance B completes clear() and commits a newer epoch + new page on race_r0.
+        st_b.clear()
+        b_ep = st_b.report_stats()["guard_epoch"]
+        self.assertGreater(b_ep, 0)
+        b_r0_key = ""
+        bidx = 0
+        while not b_r0_key:
+            cand = f"race_b_r0_{bidx}"
+            bidx += 1
+            dk = st_b._guarded_entry_dkey(st_b._ns_tag, b_ep, cand)
+            if store_race.placement.rank(store_race.placement.bucket(dk)) == race_r0:
+                b_r0_key = cand
+        pool.data[3].fill_(9.5)
+        self.assertEqual(
+            st_b.batch_set_v1([b_r0_key], torch.arange(12, 16, dtype=torch.int64)),
+            [True],
+        )
+
+        # Resume A -> DEADLINE on bucket 1 -> Phase-1 ABORT writes only its own tombstone.
+        release_a_prep_b1.set()
+        t_a.join(timeout=5.0)
+        store_race.update_bucket = orig_race_update  # type: ignore[assignment]
+        self.assertFalse(t_a.is_alive())
+        self.assertEqual(
+            [b for b, _ in a_calls],
+            [race_buckets[0], race_buckets[1], race_buckets[0]],
+        )
+        self.assertNotEqual(a_calls[2][1], race_commit_dkey)
+        self.assertNotEqual(a_calls[2][1], race_prep_dkey)
+
+        race_inspector = GuardedKV(store_race)
+        for b in race_buckets:
+            ok_c, raw_c = race_inspector.get_bytes(st_b._ns_epoch_path, 8, bucket=b)
+            ok_p, raw_p = race_inspector.get_bytes(race_prep_path, 16, bucket=b)
+            self.assertTrue(ok_c and ok_p)
+            assert raw_c is not None and raw_p is not None
+            self.assertEqual(
+                (int.from_bytes(raw_c, "little"), int.from_bytes(raw_p[:8], "little")),
+                (b_ep, b_ep),
+            )
+
+        # Block rank 1 and restart: fresh instance must adopt b_ep and hit b_r0_key.
+        store_race.down_ranks.add(race_r1)
+        st_c = DaosHiCacheStorage(
+            _make_cfg(extra_config=extra), dfs=GuardedKV(store_race)
+        )
+        st_c._evict_loop = lambda: None
+        st_c.register_mem_pool_host(pool)
+        self.assertTrue(st_c._ns_epoch_loaded)
+        self.assertEqual(st_c.report_stats()["guard_epoch"], b_ep)
+        self.assertEqual(st_c.batch_exists([b_r0_key]), 1)
+        st_c.close()
+        st_b.close()
+        st_a.close()
 
     def test_rank_guard_config_validation(self):
         dfs = FakeDfs()
