@@ -92,6 +92,8 @@ _EXISTS_CHUNK = 32
 _CREATE_RETRY_LIMIT = 3
 _CLOCK_SKEW_S = 2.0
 _TRASH_DIR_NAME = ".trash"
+_GUARDED_DKEY_MAGIC = b"SGH1"
+_GUARDED_DKEY_LEN = 48  # 4B magic + 12B ns_tag + 8B epoch + 24B name_hash
 
 
 def _cfg_value(
@@ -472,6 +474,9 @@ class DaosHiCacheStorage(HiCacheStorage):
         self._scan_thread: Optional[threading.Thread] = None
         self._evict_thread: Optional[threading.Thread] = None
         self._reap_thread: Optional[threading.Thread] = None
+        self._reclaim_thread: Optional[threading.Thread] = None
+        self._reclaim_started = False
+        self._stale_epoch_reclaim_pending = False
 
         self._stats: Dict[str, Any] = {
             "exists_calls": 0,
@@ -490,6 +495,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             "evict_trashed": 0,
             "evict_reaped": 0,
             "guard_dropped": 0,
+            "guard_reclaimed_objects": 0,
             "scan_objects": 0,
             "scan_bytes": 0,
             "scan_done": self._cap_index is None or not self._scan_on_start,
@@ -539,6 +545,7 @@ class DaosHiCacheStorage(HiCacheStorage):
         else:
             self._dfs = DfsSys(self._pool_name, self._cont_name, sys=self._sys_name)
         self._ns_base: str = ""
+        self._ns_tag: bytes = b""
         self._ns_epoch: int = 0
         self._ns_epoch_path: str = ""
         self._ns_epoch_loaded: bool = not self._use_guarded_kv
@@ -632,16 +639,84 @@ class DaosHiCacheStorage(HiCacheStorage):
     def _guarded_dir_for_epoch(ns_base: str, epoch: int) -> str:
         return ns_base if epoch <= 0 else f"{ns_base}/e{epoch}"
 
-    def _read_guarded_epoch(self, epoch_path: str) -> Tuple[bool, int]:
-        """Read persisted namespace epoch from guarded store.
+    @staticmethod
+    def _ns_tag_for(ns_base: str) -> bytes:
+        return hashlib.sha256(ns_base.encode()).digest()[:12]
 
-        Returns ``(True, epoch)`` when confirmed (``0`` if absent), or
-        ``(False, 0)`` if the store is not ready, timed out, or errored.
+    @staticmethod
+    def _guarded_entry_dkey(ns_tag: bytes, epoch: int, name: str) -> bytes:
+        return (
+            _GUARDED_DKEY_MAGIC
+            + ns_tag
+            + int(epoch).to_bytes(8, "big")
+            + hashlib.sha256(name.encode()).digest()[:24]
+        )
+
+    @staticmethod
+    def _parse_guarded_dkey(dkey: bytes) -> Optional[Tuple[bytes, int]]:
+        if len(dkey) != _GUARDED_DKEY_LEN or dkey[:4] != _GUARDED_DKEY_MAGIC:
+            return None
+        return dkey[4:16], int.from_bytes(dkey[16:24], "big")
+
+    def _guarded_rank_buckets(self) -> List[int]:
+        """Return one deterministic representative bucket per distinct rank."""
+        store = self._guarded_store()
+        if store is None:
+            return []
+        placement = getattr(store, "placement", None)
+        nbuckets = getattr(store, "nbuckets", 0)
+        if placement is None or nbuckets <= 0:
+            return []
+        seen_ranks: Set[int] = set()
+        buckets: List[int] = []
+        for b in range(nbuckets):
+            r = placement.rank(b)
+            if r not in seen_ranks:
+                seen_ranks.add(r)
+                buckets.append(b)
+        return buckets
+
+    def _guarded_any_rank_down(self, buckets: Sequence[int]) -> bool:
+        store = self._guarded_store()
+        if store is None:
+            return False
+        breaker = getattr(store, "breaker", None)
+        placement = getattr(store, "placement", None)
+        if breaker is None or placement is None:
+            return False
+        return any(breaker.state(placement.rank(b)) != CLOSED for b in buckets)
+
+    def _read_guarded_epoch(self, epoch_path: str) -> Tuple[bool, int]:
+        """Read persisted namespace epoch across rank replicas.
+
+        Replicating the 8-byte epoch onto one bucket per rank ensures a single
+        down rank never blocks reads or writes to healthy ranks. Returns
+        ``(True, epoch)`` once at least one rank answers (``0`` if absent), or
+        ``(False, 0)`` if no rank is reachable or the store errored.
         """
-        if self._guarded_path_rank_down(epoch_path):
+        store = self._guarded_store()
+        ready = getattr(store, "ready", None) if store is not None else None
+        if ready is not None and not ready.is_set():
             return False, 0
         try:
             get_bytes = getattr(self._dfs, "get_bytes", None)
+            buckets = self._guarded_rank_buckets()
+            if (
+                callable(get_bytes)
+                and buckets
+                and callable(getattr(store, "fetch_bucket", None))
+            ):
+                answered = 0
+                max_epoch = 0
+                for b in buckets:
+                    ok, raw = get_bytes(epoch_path, 8, bucket=b)
+                    if ok:
+                        answered += 1
+                        if raw is not None:
+                            max_epoch = max(max_epoch, int.from_bytes(raw, "little"))
+                if answered == 0:
+                    return False, 0
+                return True, max_epoch
             if callable(get_bytes):
                 ok, raw = get_bytes(epoch_path, 8)
                 if not ok:
@@ -650,9 +725,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                     return True, 0
                 return True, int.from_bytes(raw, "little")
             size = self._dfs.stat_size(epoch_path)
-            if size is None:
-                return True, 0
-            if size != 8:
+            if size is None or size != 8:
                 return True, 0
             buf = ctypes.create_string_buffer(8)
             if not self._dfs.read_segments(epoch_path, [(ctypes.addressof(buf), 8)]):
@@ -665,10 +738,31 @@ class DaosHiCacheStorage(HiCacheStorage):
             return False, 0
 
     def _write_guarded_epoch(self, epoch_path: str, epoch: int) -> bool:
-        """Persist namespace epoch to guarded store. Returns True on commit."""
+        """Persist namespace epoch across every rank's home bucket (no relocation).
+
+        Returns ``True`` only when every rank replica commits so any surviving
+        rank holds the latest committed epoch during a future single-rank outage.
+        """
         data = int(epoch).to_bytes(8, "little")
+        store = self._guarded_store()
         try:
             put_bytes = getattr(self._dfs, "put_bytes", None)
+            buckets = self._guarded_rank_buckets()
+            if (
+                callable(put_bytes)
+                and buckets
+                and callable(getattr(store, "update_bucket", None))
+            ):
+                if self._guarded_holding() or self._guarded_any_rank_down(buckets):
+                    with self._lock:
+                        self._stats["guard_dropped"] += 1
+                    return False
+                for b in buckets:
+                    if not put_bytes(epoch_path, data, bucket=b):
+                        with self._lock:
+                            self._stats["guard_dropped"] += 1
+                        return False
+                return True
             if callable(put_bytes):
                 ok = bool(put_bytes(epoch_path, data))
             else:
@@ -692,6 +786,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             return True
         if not self._enter_dfs_user():
             return False
+        reclaim = False
         try:
             with self._evict_lock:
                 with self._lock:
@@ -713,6 +808,9 @@ class DaosHiCacheStorage(HiCacheStorage):
                     changed = epoch != self._ns_epoch or ns_dir != self._ns_dir
                     self._ns_epoch = epoch
                     self._ns_epoch_loaded = True
+                    if epoch > 0 and self._is_writer:
+                        self._stale_epoch_reclaim_pending = True
+                        reclaim = True
                     if changed:
                         self._ns_dir = ns_dir
                         self._ns_gen += 1
@@ -730,7 +828,9 @@ class DaosHiCacheStorage(HiCacheStorage):
                             self._tracked_sizes.clear()
                             self._scan_touched.clear()
                         self._key_cond.notify_all()
-                return True
+            if reclaim:
+                self._ensure_reclaim_worker()
+            return True
         finally:
             self._exit_dfs_user()
 
@@ -739,6 +839,7 @@ class DaosHiCacheStorage(HiCacheStorage):
         ns_base = f"{self._root}/{ns}"
         if self._ns_ready and ns_base == self._ns_base:
             return
+        start_reclaim = False
         with self._evict_lock, self._reap_lock:
             if self._ns_ready and ns_base == self._ns_base:
                 return
@@ -755,14 +856,23 @@ class DaosHiCacheStorage(HiCacheStorage):
                 if self._use_guarded_kv
                 else ns_base
             )
+            ns_tag = self._ns_tag_for(ns_base) if self._use_guarded_kv else b""
             self._dfs.mkdir_p(ns_dir)
             with self._lock:
                 self._ns_base = ns_base
+                self._ns_tag = ns_tag
                 self._ns_epoch = epoch
                 self._ns_epoch_path = epoch_path
                 self._ns_epoch_loaded = epoch_loaded
                 self._ns_dir = ns_dir
                 self._ns_gen += 1
+                self._stale_epoch_reclaim_pending = bool(
+                    self._use_guarded_kv
+                    and epoch_loaded
+                    and epoch > 0
+                    and self._is_writer
+                )
+                start_reclaim = self._stale_epoch_reclaim_pending
                 if switching:
                     self._known_keys.clear()
                     if self._cap_index is not None:
@@ -806,6 +916,8 @@ class DaosHiCacheStorage(HiCacheStorage):
                 self._trash_dir_obj = None
             self._ns_ready = True
         self._start_capacity_workers(ns_dir)
+        if start_reclaim:
+            self._ensure_reclaim_worker()
         logger.info("DaosHiCacheStorage namespace dir: %s", self._ns_dir)
 
     def _get_ns_dir_obj(self) -> Any:
@@ -1052,7 +1164,7 @@ class DaosHiCacheStorage(HiCacheStorage):
 
     def _enter_read_inflight(
         self, name: str, expected_ns_gen: Optional[int] = None
-    ) -> Optional[Tuple[int, str]]:
+    ) -> Optional[Tuple[int, str, bytes, int]]:
         with self._lock:
             if self._closed:
                 return None
@@ -1060,16 +1172,18 @@ class DaosHiCacheStorage(HiCacheStorage):
             if self._ns_gen != ns_gen:
                 return None
             ns_dir = self._ns_dir
+            ns_tag = self._ns_tag
+            ns_epoch = self._ns_epoch
             if self._cap_index is not None or self._use_guarded_kv:
                 key = (ns_gen, name)
                 if key in self._evicting:
                     return None
                 self._inflight[key] = self._inflight.get(key, 0) + 1
-            return ns_gen, ns_dir
+            return ns_gen, ns_dir, ns_tag, ns_epoch
 
     def _enter_write_inflight(
         self, name: str, expected_ns_gen: Optional[int] = None
-    ) -> Optional[Tuple[int, str]]:
+    ) -> Optional[Tuple[int, str, bytes, int]]:
         with self._lock:
             if self._closed:
                 return None
@@ -1077,8 +1191,10 @@ class DaosHiCacheStorage(HiCacheStorage):
             if self._ns_gen != ns_gen:
                 return None
             ns_dir = self._ns_dir
+            ns_tag = self._ns_tag
+            ns_epoch = self._ns_epoch
             if self._cap_index is None and not self._use_guarded_kv:
-                return ns_gen, ns_dir
+                return ns_gen, ns_dir, ns_tag, ns_epoch
             key = (ns_gen, name)
             while (
                 key in self._evicting
@@ -1089,7 +1205,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             if self._closed or self._ns_gen != ns_gen:
                 return None
             self._inflight[key] = self._inflight.get(key, 0) + 1
-            return ns_gen, ns_dir
+            return ns_gen, self._ns_dir, self._ns_tag, self._ns_epoch
 
     def _exit_inflight(self, ns_gen: int, name: str) -> None:
         wake = False
@@ -1167,7 +1283,9 @@ class DaosHiCacheStorage(HiCacheStorage):
         holding = getattr(store, "holding", None)
         return bool(holding()) if callable(holding) else False
 
-    def _guarded_down_keys(self, ns_dir: str, names: Sequence[str]) -> Set[str]:
+    def _guarded_down_keys(
+        self, ns_tag: bytes, ns_epoch: int, names: Sequence[str]
+    ) -> Set[str]:
         store = self._guarded_store()
         if store is None:
             return set()
@@ -1181,26 +1299,12 @@ class DaosHiCacheStorage(HiCacheStorage):
         }
         if not down_ranks:
             return set()
-        dkey_fn = getattr(self._dfs, "_dkey", GuardedKV._dkey)
         down: Set[str] = set()
         for name in names:
-            dkey = dkey_fn(f"{ns_dir}/{name}")
+            dkey = self._guarded_entry_dkey(ns_tag, ns_epoch, name)
             if placement.rank(placement.bucket(dkey)) in down_ranks:
                 down.add(name)
         return down
-
-    def _guarded_path_rank_down(self, path: str) -> bool:
-        store = self._guarded_store()
-        if store is None:
-            return False
-        breaker = getattr(store, "breaker", None)
-        placement = getattr(store, "placement", None)
-        if breaker is None or placement is None:
-            return False
-        dkey_fn = getattr(self._dfs, "_dkey", GuardedKV._dkey)
-        dkey = dkey_fn(path)
-        rank = placement.rank(placement.bucket(dkey))
-        return breaker.state(rank) != CLOSED
 
     def _discard_entry(self, name: str) -> Optional[bool]:
         """Remove ``name`` from the active namespace (via ``.trash`` when grace > 0).
@@ -1217,7 +1321,8 @@ class DaosHiCacheStorage(HiCacheStorage):
             # completes after recovery.
             if self._guarded_holding():
                 return None
-            if not self._dfs.remove(f"{self._ns_dir}/{name}"):
+            target = self._guarded_entry_dkey(self._ns_tag, self._ns_epoch, name)
+            if not self._dfs.remove(target):
                 with self._lock:
                     self._stats["guard_dropped"] += 1
                 return None
@@ -1261,7 +1366,8 @@ class DaosHiCacheStorage(HiCacheStorage):
                 with self._lock:
                     cap = self._cap_index
                     ns_gen = self._ns_gen
-                    ns_dir = self._ns_dir
+                    ns_tag = self._ns_tag
+                    ns_epoch = self._ns_epoch
                 if cap is None:
                     return 0
                 failed: Set[str] = set()
@@ -1282,7 +1388,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                             else ()
                         )
                     if tracked_names:
-                        skip |= self._guarded_down_keys(ns_dir, tracked_names)
+                        skip |= self._guarded_down_keys(ns_tag, ns_epoch, tracked_names)
                     victims = cap.victims(skip=skip)
                     if not victims:
                         break
@@ -1350,8 +1456,151 @@ class DaosHiCacheStorage(HiCacheStorage):
                 break
             try:
                 self._evict_once()
+                if self._stale_epoch_reclaim_pending:
+                    self._reclaim_stale_epochs_once()
             except Exception as e:  # pragma: no cover - keep worker alive
                 logger.warning("DaosHiCacheStorage evict loop failed: %s", e)
+
+    def _ensure_reclaim_worker(self) -> None:
+        if not self._use_guarded_kv or not self._is_writer:
+            return
+        with self._lock:
+            if self._closed or not self._stale_epoch_reclaim_pending:
+                return
+            if self._evict_thread is not None:
+                self._evict_wake.set()
+                return
+            if self._reclaim_started:
+                return
+            self._reclaim_started = True
+        try:
+            t = self._spawn_bg_worker(
+                f"DaosHiCache-reclaim-{self.storage_config.tp_rank}",
+                self._reclaim_loop,
+            )
+        except Exception:
+            with self._lock:
+                self._reclaim_started = False
+            raise
+        with self._lock:
+            self._reclaim_thread = t
+            if t is None:
+                self._reclaim_started = False
+
+    def _reclaim_loop(self) -> None:
+        while not self._stop_event.is_set():
+            if self._stale_epoch_reclaim_pending:
+                try:
+                    self._reclaim_stale_epochs_once()
+                except Exception as e:  # pragma: no cover - keep worker alive
+                    logger.warning("DaosHiCacheStorage reclaim loop failed: %s", e)
+            self._stop_event.wait(timeout=1.0)
+
+    def _reclaim_stale_epochs_once(self) -> int:
+        """Physically punch previous-epoch tagged dkeys for this namespace.
+
+        Retains ``_stale_epoch_reclaim_pending = True`` until every bucket has
+        been enumerated and every obsolete dkey (``epoch < current_epoch``) has
+        been confirmed deleted without ``holding()`` or ``Dropped``.
+        """
+        if not self._use_guarded_kv or not self._enter_dfs_user():
+            return 0
+        reclaimed = 0
+        try:
+            with self._reap_lock:
+                store = self._guarded_store()
+                list_dkeys = (
+                    getattr(store, "list_dkeys", None) if store is not None else None
+                )
+                nbuckets = getattr(store, "nbuckets", 0) if store is not None else 0
+                if not callable(list_dkeys) or nbuckets <= 0:
+                    with self._lock:
+                        self._stale_epoch_reclaim_pending = False
+                    return 0
+                if self._guarded_holding():
+                    return 0
+                with self._lock:
+                    if self._closed:
+                        return 0
+                    ns_tag = self._ns_tag
+                    target_epoch = self._ns_epoch
+                if target_epoch <= 0 or not ns_tag:
+                    with self._lock:
+                        self._stale_epoch_reclaim_pending = False
+                    return 0
+
+                complete = True
+                for b in range(nbuckets):
+                    if (
+                        self._closed
+                        or self._stop_event.is_set()
+                        or self._guarded_holding()
+                    ):
+                        complete = False
+                        break
+                    with self._lock:
+                        if self._ns_tag != ns_tag or self._ns_epoch != target_epoch:
+                            complete = False
+                            break
+                    try:
+                        dkeys = list_dkeys(b)
+                    except (DaosError, OSError, ValueError, RuntimeError) as e:
+                        logger.warning(
+                            "daos stale epoch list_dkeys(bucket=%d) failed: %s", b, e
+                        )
+                        with self._lock:
+                            self._stats["errors"] += 1
+                        complete = False
+                        continue
+                    if dkeys is None:
+                        complete = False
+                        continue
+                    for dk in dkeys:
+                        if (
+                            self._closed
+                            or self._stop_event.is_set()
+                            or self._guarded_holding()
+                        ):
+                            complete = False
+                            break
+                        parsed = self._parse_guarded_dkey(dk)
+                        if parsed is None:
+                            continue
+                        dk_tag, dk_epoch = parsed
+                        if dk_tag != ns_tag or dk_epoch >= target_epoch:
+                            continue
+                        try:
+                            ok = bool(self._dfs.remove(dk))
+                        except (DaosError, OSError, ValueError, RuntimeError) as e:
+                            logger.warning("daos stale epoch punch failed: %s", e)
+                            with self._lock:
+                                self._stats["errors"] += 1
+                            complete = False
+                            continue
+                        if not ok or self._guarded_holding():
+                            if not ok:
+                                with self._lock:
+                                    self._stats["guard_dropped"] += 1
+                            complete = False
+                            continue
+                        reclaimed += 1
+                with self._lock:
+                    if reclaimed:
+                        self._stats["guard_reclaimed_objects"] += reclaimed
+                    if (
+                        complete
+                        and not self._closed
+                        and self._ns_tag == ns_tag
+                        and self._ns_epoch == target_epoch
+                    ):
+                        self._stale_epoch_reclaim_pending = False
+        finally:
+            self._exit_dfs_user()
+        return reclaimed
+
+    def reclaim_stale_epochs_now(self) -> int:
+        """Synchronously reclaim previous-epoch dkeys in ``rank_guard`` mode."""
+        return self._reclaim_stale_epochs_once()
 
     def _reap_trash_once(self) -> int:
         trash_dir = self._trash_dir
@@ -1496,11 +1745,21 @@ class DaosHiCacheStorage(HiCacheStorage):
     def _stat_ok(self, key: str, pool_name: str) -> bool:
         if self._use_guarded_kv and not self._sync_guarded_epoch():
             return False
-        path = self._entry_path(key, pool_name)
+        name = self._entry_name(key, pool_name)
+        if self._use_guarded_kv:
+            with self._lock:
+                ns_dir = self._ns_dir
+                ns_tag = self._ns_tag
+                ns_epoch = self._ns_epoch
+            path_label = f"{ns_dir}/{name}"
+            target: Any = self._guarded_entry_dkey(ns_tag, ns_epoch, name)
+        else:
+            path_label = f"{self._ns_dir}/{name}"
+            target = path_label
         try:
-            size = self._dfs.stat_size(path)
+            size = self._dfs.stat_size(target)
         except (DaosError, OSError, ValueError, RuntimeError) as e:
-            logger.warning("daos stat failed %s: %s", path, e)
+            logger.warning("daos stat failed %s: %s", path_label, e)
             with self._lock:
                 self._stats["errors"] += 1
             return False
@@ -1527,11 +1786,12 @@ class DaosHiCacheStorage(HiCacheStorage):
         ns_info = self._enter_read_inflight(name, expected_ns_gen=expected_ns_gen)
         if ns_info is None:
             return False, 0
-        ns_gen, ns_dir = ns_info
+        ns_gen, ns_dir, ns_tag, ns_epoch = ns_info
         path = f"{ns_dir}/{name}"
         try:
             if self._use_guarded_kv:
-                if not self._dfs.read_segments(path, segments):
+                target = self._guarded_entry_dkey(ns_tag, ns_epoch, name)
+                if not self._dfs.read_segments(target, segments):
                     return False, 0
                 self._record_read_hit(ns_gen, name, total_expected)
                 return True, total_expected
@@ -1607,23 +1867,28 @@ class DaosHiCacheStorage(HiCacheStorage):
         ns_info = self._enter_write_inflight(name, expected_ns_gen=expected_ns_gen)
         if ns_info is None:
             return False, 0
-        ns_gen, ns_dir = ns_info
+        ns_gen, ns_dir, ns_tag, ns_epoch = ns_info
         final_path = f"{ns_dir}/{name}"
         try:
-            have = self._dfs.stat_size(final_path)
-            if have == total:
-                self._record_write_live(ns_gen, name, total, skipped=True)
-                return True, 0
-
             if self._use_guarded_kv:
+                target = self._guarded_entry_dkey(ns_tag, ns_epoch, name)
+                have = self._dfs.stat_size(target)
+                if have == total:
+                    self._record_write_live(ns_gen, name, total, skipped=True)
+                    return True, 0
                 if self._ns_gen != ns_gen:
                     return False, 0
-                if not self._dfs.write_segments(final_path, segments):
+                if not self._dfs.write_segments(target, segments):
                     with self._lock:
                         self._stats["guard_dropped"] += 1
                     return False, 0
                 self._record_write_live(ns_gen, name, total, skipped=False)
                 return True, total
+
+            have = self._dfs.stat_size(final_path)
+            if have == total:
+                self._record_write_live(ns_gen, name, total, skipped=True)
+                return True, 0
 
             dir_obj = self._get_ns_dir_obj() if hasattr(self._dfs, "move") else None
             if dir_obj is None or self._ns_gen != ns_gen:
@@ -2102,7 +2367,7 @@ class DaosHiCacheStorage(HiCacheStorage):
     def _advance_guarded_epoch(
         self, ns_gen: int, ns_base: str, epoch_path: str, cap: Any
     ) -> bool:
-        """Persist the next namespace epoch so keys from prior instances miss."""
+        """Persist the next namespace epoch across every rank so prior keys miss."""
         with self._evict_lock:
             with self._lock:
                 if (
@@ -2113,7 +2378,8 @@ class DaosHiCacheStorage(HiCacheStorage):
                 ):
                     return False
                 cur_epoch = self._ns_epoch
-            if self._guarded_holding() or self._guarded_path_rank_down(epoch_path):
+            buckets = self._guarded_rank_buckets()
+            if self._guarded_holding() or self._guarded_any_rank_down(buckets):
                 with self._lock:
                     self._stats["guard_dropped"] += 1
                 return False
@@ -2138,6 +2404,7 @@ class DaosHiCacheStorage(HiCacheStorage):
                 self._ns_epoch_loaded = True
                 self._ns_dir = new_ns_dir
                 self._ns_gen += 1
+                self._stale_epoch_reclaim_pending = True
                 self._known_keys.clear()
                 if self._cap_index is not None:
                     idx_cls = (
@@ -2303,7 +2570,20 @@ class DaosHiCacheStorage(HiCacheStorage):
                     and epoch_path
                     and not self._guarded_holding()
                 ):
-                    self._advance_guarded_epoch(ns_gen, ns_base, epoch_path, cap)
+                    if self._advance_guarded_epoch(ns_gen, ns_base, epoch_path, cap):
+                        # Drain any remaining in-flight ops pinned to the previous
+                        # generation before physically punching obsolete dkeys.
+                        with self._lock:
+                            while (
+                                any(g == ns_gen for g, _ in self._inflight)
+                                and not self._closed
+                            ):
+                                self._key_cond.wait()
+                        removed += self._reclaim_stale_epochs_once()
+                        if self._stale_epoch_reclaim_pending:
+                            self._ensure_reclaim_worker()
+                    elif self._stale_epoch_reclaim_pending:
+                        self._reclaim_stale_epochs_once()
 
             logger.info(
                 "DaosHiCacheStorage cleared %d objects in %s",
@@ -2329,6 +2609,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             st["rank_guard"] = self._use_guarded_kv
             if self._use_guarded_kv:
                 st["guard_epoch"] = self._ns_epoch
+                st["guard_reclaim_pending"] = self._stale_epoch_reclaim_pending
             if self._cap_index is not None:
                 st["capacity_bytes"] = self._cap_index.capacity
                 st["tracked_bytes"] = self._cap_index.total

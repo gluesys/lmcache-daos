@@ -61,7 +61,7 @@ class FakeGuardedStore:
 
     def __init__(self, nbuckets: int = 64, *, punch_hold: bool = False) -> None:
         self._lock = threading.Lock()
-        self._data: Dict[Tuple[bytes, bytes], bytes] = {}
+        self._data: Dict[Tuple[int, bytes, bytes], bytes] = {}
         self.nbuckets = nbuckets
         self.placement = BucketPlacement(nbuckets, lambda b: b % 2)
         self.breaker = Breaker(max_open_secs=60.0)
@@ -84,28 +84,28 @@ class FakeGuardedStore:
             and any(self.breaker.state(r) != CLOSED for r in (0, 1))
         )
 
-    def _is_rank_down(self, dkey: bytes) -> bool:
-        rank = self.placement.rank(self.placement.bucket(dkey))
+    def _is_bucket_down(self, b: int) -> bool:
+        rank = self.placement.rank(b)
         return (
             self.down
             or rank in self.down_ranks
             or self.breaker.state(rank) != CLOSED
         )
 
-    def fetch(self, dkey: bytes, items, single: bool = False, on_reap=None):
+    def fetch_bucket(self, b: int, dkey: bytes, items, single=False, on_reap=None):
         if not self.ready.is_set():
             return NOT_READY, None
         with self._lock:
             for _, buf, _ in items:
                 self.seen.append(ctypes.addressof(buf))
-            if self._is_rank_down(dkey) or (
+            if self._is_bucket_down(b) or (
                 self.down_data_fetch and any(ak == b"d" for ak, _, _ in items)
             ):
                 self.parked.extend(buf for _, buf, _ in items)
                 return DEADLINE, None
             got: List[int] = []
             for akey, buf, n in items:
-                val = self._data.get((dkey, akey))
+                val = self._data.get((b, dkey, akey))
                 if val is None or len(val) > n:
                     got.append(0)
                 else:
@@ -113,22 +113,37 @@ class FakeGuardedStore:
                     got.append(len(val))
             return 0, got
 
-    def update(self, dkey: bytes, items, single: bool = False) -> int:
+    def fetch_home(self, dkey: bytes, items, single=False, on_reap=None):
+        return self.fetch_bucket(
+            self.placement.bucket(dkey), dkey, items, single=single, on_reap=on_reap
+        )
+
+    def fetch(self, dkey: bytes, items, single=False, on_reap=None):
+        return self.fetch_home(dkey, items, single=single, on_reap=on_reap)
+
+    def update_bucket(self, b: int, dkey: bytes, items, single=False) -> int:
         if not self.ready.is_set():
             return NOT_READY
         with self._lock:
             for _, buf, _ in items:
                 self.seen.append(ctypes.addressof(buf))
-            if self._is_rank_down(dkey):
+            if self._is_bucket_down(b):
                 self.parked.extend(buf for _, buf, _ in items)
                 return DEADLINE
             for akey, buf, n in items:
-                self._data[(dkey, akey)] = ctypes.string_at(ctypes.addressof(buf), n)
+                self._data[(b, dkey, akey)] = ctypes.string_at(ctypes.addressof(buf), n)
             return 0
+
+    def update_home(self, dkey: bytes, items, single=False) -> int:
+        return self.update_bucket(self.placement.bucket(dkey), dkey, items, single=single)
+
+    def update(self, dkey: bytes, items, single=False) -> int:
+        return self.update_home(dkey, items, single=single)
 
     def punch(self, dkey: bytes, akeys=None) -> int:
         if not self.ready.is_set():
             return NOT_READY
+        b = self.placement.bucket(dkey)
         with self._lock:
             self.punch_calls += 1
             if self.holding():
@@ -136,12 +151,24 @@ class FakeGuardedStore:
                 # without deleting from live ranks while a rank is down.
                 self.held.add(dkey)
                 return 0
-            if self._is_rank_down(dkey):
+            if self._is_bucket_down(b):
                 return DEADLINE
-            for k in [k for k in self._data if k[0] == dkey]:
-                if akeys is None or k[1] in akeys:
+            for k in [k for k in self._data if k[0] == b and k[1] == dkey]:
+                if akeys is None or k[2] in akeys:
                     del self._data[k]
             return 0
+
+    def list_dkeys(self, bucket: int) -> Optional[List[bytes]]:
+        if not self.ready.is_set():
+            return None
+        with self._lock:
+            if self._is_bucket_down(bucket):
+                return None
+            return sorted({dk for bk, dk, _ in self._data if bk == bucket})
+
+    def has_dkey(self, dkey: bytes) -> bool:
+        with self._lock:
+            return any(dk == dkey for _, dk, _ in self._data)
 
     def close(self) -> None:
         self.closed = True
@@ -1706,7 +1733,7 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         while len(r1_keys) < 2 or len(r0_keys) < 2:
             cand = f"rk_{idx}"
             idx += 1
-            dkey = GuardedKV._dkey(f"{st._ns_dir}/{cand}")
+            dkey = st._guarded_entry_dkey(st._ns_tag, st._ns_epoch, cand)
             rank = store.placement.rank(store.placement.bucket(dkey))
             if rank == 1 and len(r1_keys) < 2:
                 r1_keys.append(cand)
@@ -1821,6 +1848,7 @@ class TestDaosHiCacheStorage(unittest.TestCase):
 
             # Once healthy, clear() punches both keys cleanly without calling iterdir()
             # and advances the persisted namespace epoch.
+            store.punch_hold = False
             store.breaker.success(1)
             self.assertFalse(store.holding())
             st.clear()
@@ -1828,13 +1856,46 @@ class TestDaosHiCacheStorage(unittest.TestCase):
             self.assertEqual(st.report_stats()["guard_epoch"], 1)
             self.assertEqual(st.batch_exists(["cl0", "cl1"]), 0)
 
+            # 2b) Breaker opens right after epoch read succeeds and before epoch
+            # write: failed clear() must NOT advance guard_epoch.
+            epoch_rank = store.placement.rank(
+                store.placement.bucket(GuardedKV._dkey(st._ns_epoch_path))
+            )
+            orig_read_epoch = st._read_guarded_epoch
+            tripped = [False]
+
+            def _read_then_trip(ep_path: str):
+                res = orig_read_epoch(ep_path)
+                if res[0] and not tripped[0]:
+                    tripped[0] = True
+                    for _ in range(store.breaker.threshold):
+                        store.breaker.miss(epoch_rank)
+                return res
+
+            st._read_guarded_epoch = _read_then_trip  # type: ignore[assignment]
+            st.clear()
+            st._read_guarded_epoch = orig_read_epoch  # type: ignore[assignment]
+            self.assertTrue(tripped[0])
+            self.assertEqual(st.report_stats()["guard_epoch"], 1)
+            store.breaker.success(epoch_rank)
+
             # 3) Restart scenario: instance 1 writes new keys and closes; a fresh instance 2
-            # sharing the same store calls clear() WITHOUT any prior batch_get/batch_set
-            # and must invalidate the previous instance's keys via persisted epoch bump.
+            # sharing the same store calls clear() WITHOUT any prior batch_get/batch_set.
+            # Previous-epoch dkeys must be both logically absent AND physically deleted,
+            # while new-epoch dkeys and foreign-namespace dkeys are preserved.
             self.assertEqual(
                 st.batch_set_v1(["rs0", "rs1"], torch.arange(0, 8, dtype=torch.int64)),
                 [True, True],
             )
+            old_dkeys = [
+                st._guarded_entry_dkey(st._ns_tag, st._ns_epoch, k)
+                for k in ("rs0", "rs1")
+            ]
+            for dk in old_dkeys:
+                self.assertTrue(store.has_dkey(dk))
+            foreign_tag = st._ns_tag_for("/hc/ns-foreign-other-model")
+            foreign_dk = st._guarded_entry_dkey(foreign_tag, 0, "keep_me")
+            self.assertTrue(GuardedKV(store).put_bytes(foreign_dk, b"foreign!"))
             st.close()
 
             st2 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
@@ -1846,6 +1907,11 @@ class TestDaosHiCacheStorage(unittest.TestCase):
             st2.clear()
             self.assertEqual(st2.report_stats()["guard_epoch"], 2)
             self.assertEqual(st2.batch_exists(["rs0", "rs1"]), 0)
+            self.assertFalse(st2.report_stats()["guard_reclaim_pending"])
+            self.assertGreaterEqual(st2.report_stats()["guard_reclaimed_objects"], 2)
+            for dk in old_dkeys:
+                self.assertFalse(store.has_dkey(dk))
+            self.assertTrue(store.has_dkey(foreign_dk))
 
             # Keys written after clear() remain visible across another restart, including
             # when the restarted instance starts while the store is not yet ready.
@@ -1854,6 +1920,8 @@ class TestDaosHiCacheStorage(unittest.TestCase):
                 st2.batch_set_v1(["rs2"], torch.arange(8, 12, dtype=torch.int64)),
                 [True],
             )
+            new_dk = st2._guarded_entry_dkey(st2._ns_tag, st2._ns_epoch, "rs2")
+            self.assertTrue(store.has_dkey(new_dk))
             st2.close()
 
             store.ready.clear()
@@ -1866,7 +1934,99 @@ class TestDaosHiCacheStorage(unittest.TestCase):
             self.assertEqual(st3.batch_exists(["rs0", "rs1"]), 0)
             self.assertEqual(st3.batch_exists(["rs2"]), 1)
             self.assertEqual(st3.report_stats()["guard_epoch"], 2)
+            self.assertTrue(store.has_dkey(new_dk))
             st3.close()
+
+    def test_rank_guard_single_rank_epoch_outage_keeps_live_rank_serving(self):
+        store = FakeGuardedStore()
+        pool = FakeHostPool(num_pages=6, page_size=4, layout="page_first_direct")
+        extra = {
+            "pool": "p",
+            "container": "c",
+            "root": "/hc",
+            "workers": 2,
+            "rank_guard": True,
+            "max_capacity_bytes": 1 << 20,
+        }
+        st1 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
+        st1._evict_loop = lambda: None
+        st1.register_mem_pool_host(pool)
+
+        # Bump epoch once so epoch=1 is replicated across every rank.
+        st1.clear()
+        self.assertEqual(st1.report_stats()["guard_epoch"], 1)
+
+        epoch_home_rank = store.placement.rank(
+            store.placement.bucket(GuardedKV._dkey(st1._ns_epoch_path))
+        )
+        live_rank = 1 - epoch_home_rank
+
+        # Pick deterministic keys on live_rank (2 keys) and epoch_home_rank (1 key).
+        live_keys: List[str] = []
+        down_keys: List[str] = []
+        idx = 0
+        while len(live_keys) < 2 or len(down_keys) < 1:
+            cand = f"sr_{idx}"
+            idx += 1
+            dk = st1._guarded_entry_dkey(st1._ns_tag, st1._ns_epoch, cand)
+            r = store.placement.rank(store.placement.bucket(dk))
+            if r == live_rank and len(live_keys) < 2:
+                live_keys.append(cand)
+            elif r == epoch_home_rank and len(down_keys) < 1:
+                down_keys.append(cand)
+
+        torch.manual_seed(555)
+        live_orig = torch.randn_like(pool.data[0])
+        pool.data[0].copy_(live_orig)
+        pool.data[1].fill_(3.25)
+        self.assertEqual(
+            st1.batch_set_v1(
+                [live_keys[0], down_keys[0]], torch.arange(0, 8, dtype=torch.int64)
+            ),
+            [True, True],
+        )
+        st1.close()
+
+        # Mark ONLY the epoch key's primary home rank as down while store.ready is set.
+        store.down_ranks.add(epoch_home_rank)
+        for _ in range(store.breaker.threshold):
+            store.breaker.miss(epoch_home_rank)
+        self.assertTrue(store.ready.is_set())
+
+        # A fresh instance must still load epoch=1 from the surviving rank and serve
+        # hits/reads/writes on the live rank without blocking.
+        st2 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
+        st2._evict_loop = lambda: None
+        st2.register_mem_pool_host(pool)
+        self.assertEqual(st2.report_stats()["guard_epoch"], 1)
+        self.assertEqual(st2.batch_exists([live_keys[0]]), 1)
+        self.assertEqual(
+            st2.batch_get_v1([live_keys[0]], torch.arange(8, 12, dtype=torch.int64)),
+            [True],
+        )
+        self.assertTrue(torch.equal(pool.data[2], live_orig))
+        pool.data[3].fill_(7.75)
+        self.assertEqual(
+            st2.batch_set_v1([live_keys[1]], torch.arange(12, 16, dtype=torch.int64)),
+            [True],
+        )
+        self.assertEqual(st2.batch_exists([live_keys[1]]), 1)
+        # Dead rank's shard still cleanly misses.
+        self.assertEqual(st2.batch_exists([down_keys[0]]), 0)
+        st2.close()
+
+        # When ALL ranks are down on a fresh start, the instance must NOT silently
+        # revert to epoch 0; once any rank recovers, it syncs to epoch=1.
+        store.down = True
+        st3 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
+        st3._evict_loop = lambda: None
+        st3.register_mem_pool_host(pool)
+        self.assertFalse(st3._ns_epoch_loaded)
+        self.assertEqual(st3.batch_exists([live_keys[0]]), 0)
+        store.down = False
+        self.assertEqual(st3.batch_exists([live_keys[0]]), 1)
+        self.assertEqual(st3.report_stats()["guard_epoch"], 1)
+        st3.close()
 
     def test_rank_guard_config_validation(self):
         dfs = FakeDfs()
