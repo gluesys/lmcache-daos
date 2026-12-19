@@ -1861,20 +1861,20 @@ class TestDaosHiCacheStorage(unittest.TestCase):
             epoch_rank = store.placement.rank(
                 store.placement.bucket(GuardedKV._dkey(st._ns_epoch_path))
             )
-            orig_read_epoch = st._read_guarded_epoch
+            orig_read_epoch = st._read_guarded_epoch_state
             tripped = [False]
 
-            def _read_then_trip(ep_path: str):
-                res = orig_read_epoch(ep_path)
+            def _read_then_trip(ep_path: str, *, require_all: bool = False):
+                res = orig_read_epoch(ep_path, require_all=require_all)
                 if res[0] and not tripped[0]:
                     tripped[0] = True
                     for _ in range(store.breaker.threshold):
                         store.breaker.miss(epoch_rank)
                 return res
 
-            st._read_guarded_epoch = _read_then_trip  # type: ignore[assignment]
+            st._read_guarded_epoch_state = _read_then_trip  # type: ignore[assignment]
             st.clear()
-            st._read_guarded_epoch = orig_read_epoch  # type: ignore[assignment]
+            st._read_guarded_epoch_state = orig_read_epoch  # type: ignore[assignment]
             self.assertTrue(tripped[0])
             self.assertEqual(st.report_stats()["guard_epoch"], 1)
             store.breaker.success(epoch_rank)
@@ -2027,6 +2027,111 @@ class TestDaosHiCacheStorage(unittest.TestCase):
         self.assertEqual(st3.batch_exists([live_keys[0]]), 1)
         self.assertEqual(st3.report_stats()["guard_epoch"], 1)
         st3.close()
+
+    def test_rank_guard_partial_epoch_write_keeps_caller_and_restarted_consistent(self):
+        store = FakeGuardedStore()
+        pool = FakeHostPool(num_pages=4, page_size=4, layout="page_first_direct")
+        extra = {
+            "pool": "p",
+            "container": "c",
+            "root": "/hc",
+            "workers": 2,
+            "rank_guard": True,
+            "max_capacity_bytes": 1 << 20,
+        }
+        st0 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
+        st0._evict_loop = lambda: None
+        st0.register_mem_pool_host(pool)
+        pool.data[0].fill_(1.25)
+        pool.data[1].fill_(2.5)
+        self.assertEqual(
+            st0.batch_set_v1(["pw0", "pw1"], torch.arange(0, 8, dtype=torch.int64)),
+            [True, True],
+        )
+        old_dkeys = [
+            st0._guarded_entry_dkey(st0._ns_tag, st0._ns_epoch, k)
+            for k in ("pw0", "pw1")
+        ]
+        st0.close()
+
+        # Restarted instance calls clear() while update_bucket succeeds on the first
+        # representative bucket and returns DEADLINE on the second (Phase-1 partial write).
+        st1 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
+        st1._evict_loop = lambda: None
+        st1.register_mem_pool_host(pool)
+        rep_buckets = st1._guarded_rank_buckets()
+        self.assertEqual(len(rep_buckets), 2)
+        self.assertEqual(st1.batch_exists(["pw0", "pw1"]), 2)
+
+        orig_update_bucket = store.update_bucket
+        phase1_calls: List[int] = []
+
+        def _fail_second_bucket(b: int, dkey: bytes, items, single=False) -> int:
+            phase1_calls.append(b)
+            if b == rep_buckets[1]:
+                return DEADLINE
+            return orig_update_bucket(b, dkey, items, single=single)
+
+        store.update_bucket = _fail_second_bucket  # type: ignore[assignment]
+        st1.clear()
+        store.update_bucket = orig_update_bucket  # type: ignore[assignment]
+        self.assertEqual(phase1_calls, [rep_buckets[0], rep_buckets[1]])
+
+        # Neither the calling instance nor a freshly restarted instance may activate
+        # the uncommitted epoch; both agree on guard_epoch=0 and hit existing keys.
+        st2 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
+        st2._evict_loop = lambda: None
+        st2.register_mem_pool_host(pool)
+        self.assertEqual(st1.report_stats()["guard_epoch"], 0)
+        self.assertEqual(st2.report_stats()["guard_epoch"], 0)
+        self.assertEqual(st1.batch_exists(["pw0", "pw1"]), 2)
+        self.assertEqual(st2.batch_exists(["pw0", "pw1"]), 2)
+        self.assertFalse(st2.report_stats()["guard_reclaim_pending"])
+        for dk in old_dkeys:
+            self.assertTrue(store.has_dkey(dk))
+        st2.close()
+
+        # Phase-2 partial commit: Phase 1 succeeds on both buckets, Phase 2 commits on
+        # bucket 0 and returns DEADLINE on bucket 1. Both caller and restarted instance
+        # must roll forward to the same committed epoch, delete old dkeys, and repair
+        # bucket 1 so a subsequent outage of bucket 0 still serves the committed epoch.
+        b1_writes = [0]
+
+        def _fail_phase2_second_bucket(b: int, dkey: bytes, items, single=False) -> int:
+            if b == rep_buckets[1]:
+                b1_writes[0] += 1
+                if b1_writes[0] == 2:
+                    return DEADLINE
+            return orig_update_bucket(b, dkey, items, single=single)
+
+        store.update_bucket = _fail_phase2_second_bucket  # type: ignore[assignment]
+        st1.clear()
+        store.update_bucket = orig_update_bucket  # type: ignore[assignment]
+        self.assertEqual(b1_writes[0], 2)
+        committed_ep = st1.report_stats()["guard_epoch"]
+        self.assertGreater(committed_ep, 0)
+        self.assertTrue(st1.report_stats()["guard_epoch_repair_pending"])
+        self.assertEqual(st1.batch_exists(["pw0", "pw1"]), 0)
+
+        st3 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
+        st3._evict_loop = lambda: None
+        st3.register_mem_pool_host(pool)
+        self.assertEqual(st3.report_stats()["guard_epoch"], committed_ep)
+        self.assertEqual(st3.batch_exists(["pw0", "pw1"]), 0)
+        self.assertFalse(st3.report_stats()["guard_epoch_repair_pending"])
+        for dk in old_dkeys:
+            self.assertFalse(store.has_dkey(dk))
+        st3.close()
+        st1.close()
+
+        # Verify bucket 1 was repaired to committed_ep even when bucket 0's rank is down.
+        rank0 = store.placement.rank(rep_buckets[0])
+        store.down_ranks.add(rank0)
+        st4 = DaosHiCacheStorage(_make_cfg(extra_config=extra), dfs=GuardedKV(store))
+        st4._evict_loop = lambda: None
+        st4.register_mem_pool_host(pool)
+        self.assertEqual(st4.report_stats()["guard_epoch"], committed_ep)
+        st4.close()
 
     def test_rank_guard_config_validation(self):
         dfs = FakeDfs()

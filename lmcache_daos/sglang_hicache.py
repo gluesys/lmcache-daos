@@ -50,6 +50,7 @@ import hashlib
 import logging
 import math
 import os
+import struct
 import threading
 import time
 import uuid
@@ -94,6 +95,8 @@ _CLOCK_SKEW_S = 2.0
 _TRASH_DIR_NAME = ".trash"
 _GUARDED_DKEY_MAGIC = b"SGH1"
 _GUARDED_DKEY_LEN = 48  # 4B magic + 12B ns_tag + 8B epoch + 24B name_hash
+_EPOCH_RECORD_STRUCT = struct.Struct("<QQ")  # (committed_epoch, prepared_epoch)
+_EPOCH_RECORD_LEN = _EPOCH_RECORD_STRUCT.size
 
 
 def _cfg_value(
@@ -477,6 +480,7 @@ class DaosHiCacheStorage(HiCacheStorage):
         self._reclaim_thread: Optional[threading.Thread] = None
         self._reclaim_started = False
         self._stale_epoch_reclaim_pending = False
+        self._epoch_repair_pending = False
 
         self._stats: Dict[str, Any] = {
             "exists_calls": 0,
@@ -686,18 +690,25 @@ class DaosHiCacheStorage(HiCacheStorage):
             return False
         return any(breaker.state(placement.rank(b)) != CLOSED for b in buckets)
 
-    def _read_guarded_epoch(self, epoch_path: str) -> Tuple[bool, int]:
-        """Read persisted namespace epoch across rank replicas.
+    def _read_guarded_epoch_state(
+        self, epoch_path: str, *, require_all: bool = False
+    ) -> Tuple[bool, int, int, bool]:
+        """Read 2-phase epoch records ``(committed, prepared)`` across rank replicas.
 
-        Replicating the 8-byte epoch onto one bucket per rank ensures a single
-        down rank never blocks reads or writes to healthy ranks. Returns
-        ``(True, epoch)`` once at least one rank answers (``0`` if absent), or
-        ``(False, 0)`` if no rank is reachable or the store errored.
+        Only the ``committed`` field activates an epoch, so a Phase-1 partial
+        write (where some rank holds ``prepared > committed`` while another
+        timed out) is never adopted as active on restart.
+
+        Returns ``(ok, committed_epoch, max_prepared, needs_repair)``. When
+        ``require_all`` is False (startup/sync), ``ok`` is True once at least
+        one rank answers so a single down rank never blocks healthy ranks.
+        When ``require_all`` is True (``clear()``), every rank replica must
+        answer.
         """
         store = self._guarded_store()
         ready = getattr(store, "ready", None) if store is not None else None
         if ready is not None and not ready.is_set():
-            return False, 0
+            return False, 0, 0, False
         try:
             get_bytes = getattr(self._dfs, "get_bytes", None)
             buckets = self._guarded_rank_buckets()
@@ -707,43 +718,78 @@ class DaosHiCacheStorage(HiCacheStorage):
                 and callable(getattr(store, "fetch_bucket", None))
             ):
                 answered = 0
-                max_epoch = 0
+                max_c = 0
+                max_p = 0
+                min_c: Optional[int] = None
                 for b in buckets:
-                    ok, raw = get_bytes(epoch_path, 8, bucket=b)
-                    if ok:
-                        answered += 1
-                        if raw is not None:
-                            max_epoch = max(max_epoch, int.from_bytes(raw, "little"))
-                if answered == 0:
-                    return False, 0
-                return True, max_epoch
+                    ok, raw = get_bytes(epoch_path, _EPOCH_RECORD_LEN, bucket=b)
+                    if not ok:
+                        continue
+                    answered += 1
+                    if raw is None:
+                        c, p = 0, 0
+                    else:
+                        c, p = _EPOCH_RECORD_STRUCT.unpack(raw)
+                        if p < c:
+                            p = c
+                    if c > max_c:
+                        max_c = c
+                    if p > max_p:
+                        max_p = p
+                    min_c = c if min_c is None else min(min_c, c)
+                if require_all:
+                    if answered != len(buckets):
+                        return False, 0, 0, False
+                elif answered == 0:
+                    return False, 0, 0, False
+                needs_repair = bool(
+                    max_c > 0
+                    and (
+                        answered < len(buckets)
+                        or (min_c is not None and min_c < max_c)
+                    )
+                )
+                return True, max_c, max_p, needs_repair
             if callable(get_bytes):
-                ok, raw = get_bytes(epoch_path, 8)
+                ok, raw = get_bytes(epoch_path, _EPOCH_RECORD_LEN)
                 if not ok:
-                    return False, 0
+                    return False, 0, 0, False
                 if raw is None:
-                    return True, 0
-                return True, int.from_bytes(raw, "little")
+                    return True, 0, 0, False
+                c, p = _EPOCH_RECORD_STRUCT.unpack(raw)
+                return True, c, max(c, p), False
             size = self._dfs.stat_size(epoch_path)
-            if size is None or size != 8:
-                return True, 0
-            buf = ctypes.create_string_buffer(8)
-            if not self._dfs.read_segments(epoch_path, [(ctypes.addressof(buf), 8)]):
-                return False, 0
-            return True, int.from_bytes(buf.raw, "little")
+            if size is None or size != _EPOCH_RECORD_LEN:
+                return True, 0, 0, False
+            buf = ctypes.create_string_buffer(_EPOCH_RECORD_LEN)
+            if not self._dfs.read_segments(
+                epoch_path, [(ctypes.addressof(buf), _EPOCH_RECORD_LEN)]
+            ):
+                return False, 0, 0, False
+            c, p = _EPOCH_RECORD_STRUCT.unpack(buf.raw)
+            return True, c, max(c, p), False
         except (DaosError, OSError, ValueError, RuntimeError) as e:
             logger.warning("daos epoch read failed %s: %s", epoch_path, e)
             with self._lock:
                 self._stats["errors"] += 1
-            return False, 0
+            return False, 0, 0, False
 
-    def _write_guarded_epoch(self, epoch_path: str, epoch: int) -> bool:
-        """Persist namespace epoch across every rank's home bucket (no relocation).
+    def _commit_guarded_epoch(
+        self, epoch_path: str, base_committed: int, next_epoch: int
+    ) -> Tuple[Optional[int], bool]:
+        """Persist ``next_epoch`` using 2-phase prepare -> commit across ranks.
 
-        Returns ``True`` only when every rank replica commits so any surviving
-        rank holds the latest committed epoch during a future single-rank outage.
+        Phase 1 writes ``(base_committed, next_epoch)`` to every rank replica:
+        ``committed`` remains ``base_committed``, so if any rank fails or times
+        out in Phase 1, no reader (current or restarted) activates ``next_epoch``.
+
+        Phase 2 writes ``(next_epoch, next_epoch)`` only after every rank
+        confirmed Phase 1. If at least one rank commits in Phase 2, the epoch
+        rolls forward to ``next_epoch`` and any lagging rank is marked for
+        repair once reachable so current and restarted instances stay aligned.
+
+        Returns ``(committed_epoch_or_None, repair_needed)``.
         """
-        data = int(epoch).to_bytes(8, "little")
         store = self._guarded_store()
         try:
             put_bytes = getattr(self._dfs, "put_bytes", None)
@@ -756,29 +802,118 @@ class DaosHiCacheStorage(HiCacheStorage):
                 if self._guarded_holding() or self._guarded_any_rank_down(buckets):
                     with self._lock:
                         self._stats["guard_dropped"] += 1
-                    return False
+                    return None, False
+                # Phase 1: PREPARE on all rank replicas (committed stays base_committed).
+                prep_data = _EPOCH_RECORD_STRUCT.pack(base_committed, next_epoch)
                 for b in buckets:
-                    if not put_bytes(epoch_path, data, bucket=b):
+                    if not put_bytes(epoch_path, prep_data, bucket=b):
                         with self._lock:
                             self._stats["guard_dropped"] += 1
-                        return False
-                return True
+                        return None, False
+                # Phase 2: COMMIT on all rank replicas.
+                commit_data = _EPOCH_RECORD_STRUCT.pack(next_epoch, next_epoch)
+                committed_any = False
+                all_committed = True
+                for b in buckets:
+                    if put_bytes(epoch_path, commit_data, bucket=b):
+                        committed_any = True
+                    else:
+                        all_committed = False
+                        with self._lock:
+                            self._stats["guard_dropped"] += 1
+                if not committed_any:
+                    return None, False
+                return next_epoch, (not all_committed)
+            commit_data = _EPOCH_RECORD_STRUCT.pack(next_epoch, next_epoch)
             if callable(put_bytes):
-                ok = bool(put_bytes(epoch_path, data))
+                ok = bool(put_bytes(epoch_path, commit_data))
             else:
-                buf = ctypes.create_string_buffer(data, 8)
+                buf = ctypes.create_string_buffer(commit_data, _EPOCH_RECORD_LEN)
                 ok = bool(
-                    self._dfs.write_segments(epoch_path, [(ctypes.addressof(buf), 8)])
+                    self._dfs.write_segments(
+                        epoch_path, [(ctypes.addressof(buf), _EPOCH_RECORD_LEN)]
+                    )
                 )
         except (DaosError, OSError, ValueError, RuntimeError) as e:
             logger.warning("daos epoch write failed %s: %s", epoch_path, e)
             with self._lock:
                 self._stats["errors"] += 1
-            return False
+            return None, False
         if not ok:
             with self._lock:
                 self._stats["guard_dropped"] += 1
-        return ok
+            return None, False
+        return next_epoch, False
+
+    def _repair_guarded_epoch_once(self) -> bool:
+        """Bring any lagging rank epoch replica up to the committed epoch."""
+        if not self._use_guarded_kv or not self._enter_dfs_user():
+            return False
+        try:
+            with self._reap_lock:
+                store = self._guarded_store()
+                put_bytes = getattr(self._dfs, "put_bytes", None)
+                get_bytes = getattr(self._dfs, "get_bytes", None)
+                buckets = self._guarded_rank_buckets()
+                if (
+                    not callable(put_bytes)
+                    or not callable(get_bytes)
+                    or not buckets
+                    or not callable(getattr(store, "update_bucket", None))
+                    or not callable(getattr(store, "fetch_bucket", None))
+                ):
+                    with self._lock:
+                        self._epoch_repair_pending = False
+                    return True
+                with self._lock:
+                    if self._closed or not self._ns_epoch_loaded:
+                        return False
+                    epoch_path = self._ns_epoch_path
+                    target_c = self._ns_epoch
+                if not epoch_path or target_c <= 0:
+                    with self._lock:
+                        self._epoch_repair_pending = False
+                    return True
+                all_synced = True
+                for b in buckets:
+                    if self._closed or self._stop_event.is_set():
+                        return False
+                    try:
+                        ok, raw = get_bytes(epoch_path, _EPOCH_RECORD_LEN, bucket=b)
+                    except (DaosError, OSError, ValueError, RuntimeError) as e:
+                        logger.warning("daos epoch repair read failed: %s", e)
+                        with self._lock:
+                            self._stats["errors"] += 1
+                        all_synced = False
+                        continue
+                    if not ok:
+                        all_synced = False
+                        continue
+                    c, p = (0, 0) if raw is None else _EPOCH_RECORD_STRUCT.unpack(raw)
+                    if c >= target_c:
+                        continue
+                    repaired = _EPOCH_RECORD_STRUCT.pack(target_c, max(target_c, p))
+                    try:
+                        wrote = bool(put_bytes(epoch_path, repaired, bucket=b))
+                    except (DaosError, OSError, ValueError, RuntimeError) as e:
+                        logger.warning("daos epoch repair write failed: %s", e)
+                        with self._lock:
+                            self._stats["errors"] += 1
+                        all_synced = False
+                        continue
+                    if not wrote:
+                        all_synced = False
+                if all_synced:
+                    with self._lock:
+                        if not self._closed and self._ns_epoch == target_c:
+                            self._epoch_repair_pending = False
+                return all_synced
+        finally:
+            self._exit_dfs_user()
+
+    def repair_guarded_epoch_now(self) -> bool:
+        """Synchronously repair lagging rank epoch replicas in ``rank_guard`` mode."""
+        return self._repair_guarded_epoch_once()
 
     def _sync_guarded_epoch(self) -> bool:
         """Ensure the persisted namespace epoch has been loaded at least once."""
@@ -786,7 +921,8 @@ class DaosHiCacheStorage(HiCacheStorage):
             return True
         if not self._enter_dfs_user():
             return False
-        reclaim = False
+        need_worker = False
+        repair_now = False
         try:
             with self._evict_lock:
                 with self._lock:
@@ -798,7 +934,9 @@ class DaosHiCacheStorage(HiCacheStorage):
                     ns_base = self._ns_base
                 if not epoch_path:
                     return False
-                ok, epoch = self._read_guarded_epoch(epoch_path)
+                ok, epoch, _prep, needs_repair = self._read_guarded_epoch_state(
+                    epoch_path
+                )
                 if not ok:
                     return False
                 ns_dir = self._guarded_dir_for_epoch(ns_base, epoch)
@@ -810,7 +948,11 @@ class DaosHiCacheStorage(HiCacheStorage):
                     self._ns_epoch_loaded = True
                     if epoch > 0 and self._is_writer:
                         self._stale_epoch_reclaim_pending = True
-                        reclaim = True
+                        need_worker = True
+                    if needs_repair and self._is_writer:
+                        self._epoch_repair_pending = True
+                        repair_now = True
+                        need_worker = True
                     if changed:
                         self._ns_dir = ns_dir
                         self._ns_gen += 1
@@ -828,7 +970,9 @@ class DaosHiCacheStorage(HiCacheStorage):
                             self._tracked_sizes.clear()
                             self._scan_touched.clear()
                         self._key_cond.notify_all()
-            if reclaim:
+            if repair_now:
+                self._repair_guarded_epoch_once()
+            if need_worker:
                 self._ensure_reclaim_worker()
             return True
         finally:
@@ -840,6 +984,7 @@ class DaosHiCacheStorage(HiCacheStorage):
         if self._ns_ready and ns_base == self._ns_base:
             return
         start_reclaim = False
+        repair_now = False
         with self._evict_lock, self._reap_lock:
             if self._ns_ready and ns_base == self._ns_base:
                 return
@@ -848,9 +993,12 @@ class DaosHiCacheStorage(HiCacheStorage):
             epoch = 0
             epoch_loaded = True
             epoch_path = ""
+            needs_repair = False
             if self._use_guarded_kv:
                 epoch_path = self._guarded_epoch_path(ns)
-                epoch_loaded, epoch = self._read_guarded_epoch(epoch_path)
+                epoch_loaded, epoch, _prep, needs_repair = (
+                    self._read_guarded_epoch_state(epoch_path)
+                )
             ns_dir = (
                 self._guarded_dir_for_epoch(ns_base, epoch)
                 if self._use_guarded_kv
@@ -872,7 +1020,16 @@ class DaosHiCacheStorage(HiCacheStorage):
                     and epoch > 0
                     and self._is_writer
                 )
-                start_reclaim = self._stale_epoch_reclaim_pending
+                self._epoch_repair_pending = bool(
+                    self._use_guarded_kv
+                    and epoch_loaded
+                    and needs_repair
+                    and self._is_writer
+                )
+                repair_now = self._epoch_repair_pending
+                start_reclaim = (
+                    self._stale_epoch_reclaim_pending or self._epoch_repair_pending
+                )
                 if switching:
                     self._known_keys.clear()
                     if self._cap_index is not None:
@@ -915,6 +1072,8 @@ class DaosHiCacheStorage(HiCacheStorage):
                 self._trash_dir = ""
                 self._trash_dir_obj = None
             self._ns_ready = True
+        if repair_now:
+            self._repair_guarded_epoch_once()
         self._start_capacity_workers(ns_dir)
         if start_reclaim:
             self._ensure_reclaim_worker()
@@ -1456,6 +1615,8 @@ class DaosHiCacheStorage(HiCacheStorage):
                 break
             try:
                 self._evict_once()
+                if self._epoch_repair_pending:
+                    self._repair_guarded_epoch_once()
                 if self._stale_epoch_reclaim_pending:
                     self._reclaim_stale_epochs_once()
             except Exception as e:  # pragma: no cover - keep worker alive
@@ -1465,7 +1626,9 @@ class DaosHiCacheStorage(HiCacheStorage):
         if not self._use_guarded_kv or not self._is_writer:
             return
         with self._lock:
-            if self._closed or not self._stale_epoch_reclaim_pending:
+            if self._closed or not (
+                self._stale_epoch_reclaim_pending or self._epoch_repair_pending
+            ):
                 return
             if self._evict_thread is not None:
                 self._evict_wake.set()
@@ -1489,6 +1652,11 @@ class DaosHiCacheStorage(HiCacheStorage):
 
     def _reclaim_loop(self) -> None:
         while not self._stop_event.is_set():
+            if self._epoch_repair_pending:
+                try:
+                    self._repair_guarded_epoch_once()
+                except Exception as e:  # pragma: no cover - keep worker alive
+                    logger.warning("DaosHiCacheStorage epoch repair loop failed: %s", e)
             if self._stale_epoch_reclaim_pending:
                 try:
                     self._reclaim_stale_epochs_once()
@@ -2367,7 +2535,7 @@ class DaosHiCacheStorage(HiCacheStorage):
     def _advance_guarded_epoch(
         self, ns_gen: int, ns_base: str, epoch_path: str, cap: Any
     ) -> bool:
-        """Persist the next namespace epoch across every rank so prior keys miss."""
+        """Persist the next namespace epoch across every rank via 2-phase commit."""
         with self._evict_lock:
             with self._lock:
                 if (
@@ -2383,15 +2551,21 @@ class DaosHiCacheStorage(HiCacheStorage):
                 with self._lock:
                     self._stats["guard_dropped"] += 1
                 return False
-            ok, persisted = self._read_guarded_epoch(epoch_path)
+            ok, persisted_c, persisted_p, _ = self._read_guarded_epoch_state(
+                epoch_path, require_all=True
+            )
             if not ok:
                 with self._lock:
                     self._stats["guard_dropped"] += 1
                 return False
-            next_epoch = max(cur_epoch, persisted) + 1
-            if not self._write_guarded_epoch(epoch_path, next_epoch):
+            base_c = max(cur_epoch, persisted_c)
+            next_epoch = max(base_c, persisted_p) + 1
+            committed_epoch, repair_needed = self._commit_guarded_epoch(
+                epoch_path, base_c, next_epoch
+            )
+            if committed_epoch is None:
                 return False
-            new_ns_dir = self._guarded_dir_for_epoch(ns_base, next_epoch)
+            new_ns_dir = self._guarded_dir_for_epoch(ns_base, committed_epoch)
             with self._lock:
                 if (
                     self._closed
@@ -2400,11 +2574,13 @@ class DaosHiCacheStorage(HiCacheStorage):
                     or self._cap_index is not cap
                 ):
                     return False
-                self._ns_epoch = next_epoch
+                self._ns_epoch = committed_epoch
                 self._ns_epoch_loaded = True
                 self._ns_dir = new_ns_dir
                 self._ns_gen += 1
                 self._stale_epoch_reclaim_pending = True
+                if repair_needed:
+                    self._epoch_repair_pending = True
                 self._known_keys.clear()
                 if self._cap_index is not None:
                     idx_cls = (
@@ -2580,7 +2756,10 @@ class DaosHiCacheStorage(HiCacheStorage):
                             ):
                                 self._key_cond.wait()
                         removed += self._reclaim_stale_epochs_once()
-                        if self._stale_epoch_reclaim_pending:
+                        if (
+                            self._stale_epoch_reclaim_pending
+                            or self._epoch_repair_pending
+                        ):
                             self._ensure_reclaim_worker()
                     elif self._stale_epoch_reclaim_pending:
                         self._reclaim_stale_epochs_once()
@@ -2610,6 +2789,7 @@ class DaosHiCacheStorage(HiCacheStorage):
             if self._use_guarded_kv:
                 st["guard_epoch"] = self._ns_epoch
                 st["guard_reclaim_pending"] = self._stale_epoch_reclaim_pending
+                st["guard_epoch_repair_pending"] = self._epoch_repair_pending
             if self._cap_index is not None:
                 st["capacity_bytes"] = self._cap_index.capacity
                 st["tracked_bytes"] = self._cap_index.total
