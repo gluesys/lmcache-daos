@@ -75,6 +75,7 @@ import ctypes
 import logging
 import os
 import math
+import re
 import struct
 import threading
 import time
@@ -133,6 +134,23 @@ _CLOCK_SKEW_S = 2.0
 
 # In a key's queue of put-off work, next to store tasks: a delete of that key.
 _DELETE = object()
+# _store_one return value when a store failed *and* removed the physical object
+# (so any prior announced accounting for that name must be dropped).
+_STORE_FAILED_REMOVED = -2
+
+
+def _encode_salt(salt: str) -> str:
+    """Reversible encoding for cache_salt so '/' never enters DFS names and
+    'tenant/a' stays distinct from 'tenant_a' across restarts."""
+    return salt.replace("%", "%25").replace("/", "%2F")
+
+
+def _decode_salt(token: str) -> str:
+    return re.sub(
+        r"%(2[Ff]|25)",
+        lambda m: "/" if m.group(1).upper() == "2F" else "%",
+        token,
+    )
 
 
 def _key_to_name(key: ObjectKey) -> str:
@@ -142,7 +160,7 @@ def _key_to_name(key: ObjectKey) -> str:
         f"{_SEP}{key.chunk_hash.hex()}"
     )
     if key.cache_salt:
-        return f"{base}{_SEP}{key.cache_salt.replace('/', '_')}"
+        return f"{base}{_SEP}{_encode_salt(key.cache_salt)}"
     return base
 
 
@@ -150,14 +168,16 @@ def _name_to_key(name: str) -> Optional[ObjectKey]:
     """Inverse of :func:`_key_to_name`, or None for anything that is not a key
     (the warm-up probe, ``.trash``, a stray file).
 
-    The '/' -> '_' fold is not reversible, so a model id such as
+    ``cache_salt`` is percent-encoded for ``%`` and ``/`` so salts containing
+    ``/`` round-trip losslessly into ``bytes_by_cache_salt``. The model-name
+    ``/`` -> ``_`` fold is not reversible, so a model id such as
     ``Qwen/Qwen3-14B`` comes back as ``Qwen_Qwen3-14B``. That key still maps
     to the same object (``_key_to_name`` of it is the same name), and locks,
-    in-flight stores, and accounting are keyed by physical DFS name so the
-    folded alias and the live key coordinate cleanly. What it loses is recency
-    -- a live request touches the real key, not this alias -- so a pre-existing
-    object is evicted in scan order, before anything stored or touched since
-    the start.
+    in-flight stores, and accounting are keyed by physical DFS name (with the
+    announced ``ObjectKey`` retained alongside its size) so the folded alias
+    and the live key coordinate cleanly. What it loses is recency -- a live
+    request touches the real key, not this alias -- so a pre-existing object
+    is evicted in scan order, before anything stored or touched since the start.
     """
     parts = name.split(_SEP)
     if len(parts) not in (4, 5) or not parts[0]:
@@ -171,7 +191,7 @@ def _name_to_key(name: str) -> Optional[ObjectKey]:
             model_name=parts[0],
             kv_rank=rank,
             object_group_id=group,
-            cache_salt=parts[4] if len(parts) == 5 else "",
+            cache_salt=_decode_salt(parts[4]) if len(parts) == 5 else "",
         )
     except ValueError:
         return None
@@ -516,9 +536,12 @@ class DaosL2Adapter(L2AdapterInterface):
         # shares locks, in-flight serialization, suspect state, and byte
         # accounting with the live ObjectKey.
         self._suspect: set = set()
-        # Names this server has announced as stored, with the payload size it
-        # announced: what the usage it reports upward is made of.
-        self._announced: Dict[str, int] = {}
+        # Names this server has announced as stored, mapped to
+        # (announced_ObjectKey, payload_size): retaining the exact ObjectKey
+        # that was announced ensures size replacements and deletes always
+        # remove the exact key registered with listeners (e.g. a folded scan
+        # alias) instead of leaving stale eviction candidates behind.
+        self._announced: Dict[str, tuple] = {}
         # Names a store/delete of this server is holding now, each with the
         # tasks put off until it is done.
         self._storing: Dict[str, list] = {}
@@ -829,7 +852,7 @@ class DaosL2Adapter(L2AdapterInterface):
                     pub_sizes = [sizes_out[i] for i in keep]
                     if state != "aborted":
                         for idx in keep:
-                            self._announced[names[idx]] = sizes_out[idx]
+                            self._announced[names[idx]] = (keys[idx], sizes_out[idx])
                         self._scanned = (pub_keys, pub_sizes)
                 if state != "aborted" and pub_keys:
                     # Under _scan_lock (not _lock) so register_listener()
@@ -874,7 +897,7 @@ class DaosL2Adapter(L2AdapterInterface):
             if self._scanned and self._scanned[0]:
                 with self._lock:
                     live = [
-                        (k, self._announced[_key_to_name(k)])
+                        self._announced[_key_to_name(k)]
                         for k, _ in zip(*self._scanned)
                         if _key_to_name(k) in self._announced
                     ]
@@ -1016,12 +1039,15 @@ class DaosL2Adapter(L2AdapterInterface):
 
     def _store_one(self, item) -> int:
         """Returns payload bytes written (>0), 0 if skipped (already present),
-        -1 on error. Sizes reported upward are payload sizes throughout; the
+        -1 on error, or ``_STORE_FAILED_REMOVED`` (-2) on error when this store
+        removed the physical object from DFS (so stale accounting must be
+        dropped). Sizes reported upward are payload sizes throughout; the
         trailer is this module's business."""
         key, obj = item
         name = _key_to_name(key)
         path = f"{self._root}/{name}"
         opened = False
+        discarded = False
         try:
             src, n = self._cbuf(obj)
             total = n + self._tail
@@ -1038,7 +1064,7 @@ class DaosL2Adapter(L2AdapterInterface):
                 # part-way would leave it at that size, part old and part new.
                 # Another server may be reading it, so it goes the way a
                 # delete does.
-                self._discard(path)
+                discarded = self._discard(path)
             h = self._dfs.open_rdwr_create(path)
             opened = True
             try:
@@ -1047,8 +1073,8 @@ class DaosL2Adapter(L2AdapterInterface):
                 self._dfs.close_obj(h)
             if wrote != n:
                 logger.warning("daos store short write %s: %d/%d", path, wrote, n)
-                self._clear_failed_store(key, path, total)
-                return -1
+                removed = self._clear_failed_store(key, path, total)
+                return _STORE_FAILED_REMOVED if removed else -1
             if suspect:
                 with self._lock:
                     self._suspect.discard(name)
@@ -1058,8 +1084,9 @@ class DaosL2Adapter(L2AdapterInterface):
             logger.warning("daos store failed %s: %s", path, e)
             self._note_error("store", e)
             if opened:
-                self._clear_failed_store(key, path, n + self._tail)
-            return -1
+                removed = self._clear_failed_store(key, path, n + self._tail)
+                return _STORE_FAILED_REMOVED if removed else -1
+            return _STORE_FAILED_REMOVED if discarded else -1
 
     def _write_sealed(self, h, obj, src, n: int) -> int:
         """Write the payload (and trailer) so that the object reaches its
@@ -1118,10 +1145,11 @@ class DaosL2Adapter(L2AdapterInterface):
                 self._chunk = 0
         return self._chunk
 
-    def _clear_failed_store(self, key: ObjectKey, path: str, total: int) -> None:
+    def _clear_failed_store(self, key: ObjectKey, path: str, total: int) -> bool:
         """Take away what a store that failed part-way left behind, to give
         the space back; it is short (see :meth:`_write_sealed`), so leaving
-        it would cost space, not a wrong hit.
+        it would cost space, not a wrong hit. Returns True when ``path`` is
+        confirmed absent from DFS afterwards.
 
         Only if it is still short: another server that stored the key in the
         meantime has a whole object there, which must stay. (One that is
@@ -1136,15 +1164,17 @@ class DaosL2Adapter(L2AdapterInterface):
         except (DaosError, OSError) as e:
             logger.warning("daos store cleanup stat failed %s: %s", path, e)
             have = -1
-        if have is None or (have == total and self._seal_last):
-            return
+        if have is None:
+            return True
+        if have == total and self._seal_last:
+            return False
         try:
             self._discard(path)
             with self._lock:
                 if self._scan_seen is not None:
                     self._scan_seen.add(name)
                 self._stats["store_failed_cleared"] += 1
-            return
+            return True
         except (DaosError, OSError) as e:
             logger.warning("daos store cleanup move failed %s: %s", path, e)
         try:
@@ -1153,7 +1183,7 @@ class DaosL2Adapter(L2AdapterInterface):
                 if self._scan_seen is not None:
                     self._scan_seen.add(name)
                 self._stats["store_failed_cleared"] += 1
-            return
+            return True
         except (DaosError, OSError) as e:
             logger.warning("daos store cleanup remove failed %s: %s", path, e)
             self._note_error("store", e)
@@ -1161,6 +1191,7 @@ class DaosL2Adapter(L2AdapterInterface):
             if not self._seal_last:
                 self._suspect.add(name)
             self._stats["store_failed_left"] += 1
+        return False
 
     def _claim_for_store(self, keys, objects, tid) -> bool:
         """One store of a key at a time in this server. An object being
@@ -1255,6 +1286,13 @@ class DaosL2Adapter(L2AdapterInterface):
                 if r < 0:
                     success = False
                     self._stats["store_failed_keys"] += 1
+                    if r == _STORE_FAILED_REMOVED:
+                        name = _key_to_name(key)
+                        with self._lock:
+                            prev = self._announced.pop(name, None)
+                        if prev is not None:
+                            dropped_keys.append(prev[0])
+                            dropped_sizes.append(prev[1])
                 elif r == 0:
                     self._stats["store_skipped"] += 1
                 else:
@@ -1262,18 +1300,20 @@ class DaosL2Adapter(L2AdapterInterface):
                     # Bytes moved are not always new usage: a repair, or a
                     # replacement of an object this server stored before,
                     # is the key it already counts. Announce the difference
-                    # from what was announced, whatever is on disk.
+                    # from what was announced, whatever is on disk, using the
+                    # exact previously announced key on replacement so no
+                    # stale scan alias stays registered with listeners.
                     name = _key_to_name(key)
                     with self._lock:
                         if self._scan_seen is not None:
                             self._scan_seen.add(name)
-                        before = self._announced.get(name)
-                        self._announced[name] = r
-                    if before == r:
-                        continue
-                    if before is not None:
-                        dropped_keys.append(key)
-                        dropped_sizes.append(before)
+                        prev = self._announced.get(name)
+                        if prev is not None and prev[1] == r:
+                            continue
+                        self._announced[name] = (key, r)
+                    if prev is not None:
+                        dropped_keys.append(prev[0])
+                        dropped_sizes.append(prev[1])
                     stored_keys.append(key)
                     sizes.append(r)
         except Exception as e:
@@ -1536,31 +1576,32 @@ class DaosL2Adapter(L2AdapterInterface):
                 # _scan_seen untouched so a running start-up scan still
                 # accounts for it).
                 with self._lock:
-                    counted = self._announced.pop(name, None)
+                    prev = self._announced.pop(name, None)
                     suppressed_scan = False
                     if self._scan_seen is not None:
                         self._scan_seen.add(name)
                         suppressed_scan = True
                 if gone:
-                    if counted is not None:
+                    if prev is not None:
                         # Gone already -- another server's delete -- but still
-                        # in the usage this one reports. Give it back.
-                        deleted.append(key)
-                        sizes.append(counted)
+                        # in the usage this one reports. Give it back using
+                        # the exact key previously announced.
+                        deleted.append(prev[0])
+                        sizes.append(prev[1])
                         deleted_names.append(name)
                     continue
-                if counted is None and suppressed_scan:
+                if prev is None and suppressed_scan:
                     # Removed before the running start-up scan ever announced
                     # it; _scan_seen will drop it from the scan's notification
                     # so net accounting stays balanced at 0.
                     removed_unannounced += 1
                     deleted_names.append(name)
                     continue
-                deleted.append(key)
+                deleted.append(prev[0] if prev is not None else key)
                 deleted_names.append(name)
                 # What this server announced for it; for an object it never
                 # announced, the payload size on disk.
-                sizes.append(counted if counted is not None
+                sizes.append(prev[1] if prev is not None
                              else size - self._tail if size > self._tail else size)
             except (DaosError, OSError) as e:
                 logger.warning("daos delete failed %s: %s", path, e)

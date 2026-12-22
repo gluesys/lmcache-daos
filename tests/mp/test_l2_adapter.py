@@ -35,6 +35,7 @@ from lmcache.v1.distributed.api import MemoryLayoutDesc, ObjectKey  # noqa: E402
 from lmcache_daos.mp.l2_adapter import (  # noqa: E402
     DaosL2Adapter,
     DaosL2AdapterConfig,
+    _decode_salt,
     _key_to_name,
     _name_to_key,
 )
@@ -1099,13 +1100,32 @@ def _store_keys(ad, keys, n):
 
 
 def test_name_to_key_roundtrip():
-    for k in (key(1), key(2, salt="tenant-a"),
+    from types import SimpleNamespace
+
+    for k in (key(1), key(2, salt="tenant-a"), key(3, salt="tenant_a"),
+              key(4, salt="a%25b"),
               ObjectKey(chunk_hash=b"\x07" * 32, model_name="m", kv_rank=0x1234,
                         object_group_id=3)):
-        back = _name_to_key(_key_to_name(k))
-        assert _key_to_name(back) == _key_to_name(k)
+        name = _key_to_name(k)
+        assert "/" not in name, name
+        back = _name_to_key(name)
+        assert _key_to_name(back) == name
         assert (back.kv_rank, back.object_group_id, back.chunk_hash, back.cache_salt) == \
             (k.kv_rank, k.object_group_id, k.chunk_hash, k.cache_salt)
+    # Older LMCache builds permitted '/' in cache_salt (newer LMCache rejects it
+    # in ObjectKeyIdentity.__post_init__): verify percent-encoding stays
+    # lossless and never collides 'tenant/a' with 'tenant_a'.
+    slash_stub = SimpleNamespace(
+        chunk_hash=bytes([3]) * 32,
+        model_name="Qwen/Qwen3-14B",
+        kv_rank=0,
+        object_group_id=0,
+        cache_salt="tenant/a",
+    )
+    slash_name = _key_to_name(slash_stub)
+    assert "/" not in slash_name and slash_name.endswith("@tenant%2Fa")
+    assert slash_name != _key_to_name(key(3, salt="tenant_a"))
+    assert _decode_salt(slash_name.rsplit("@", 1)[1]) == "tenant/a"
     # '/' is folded, so the model comes back folded (same object, see docstring)
     assert _name_to_key(_key_to_name(key(1))).model_name == "Qwen_Qwen3-14B"
     for junk in (".daos-l2-probe.123", ".trash", "a@b", "m@zz@0@00", "m@0@0@0g", "@0@0@00"):
@@ -1115,26 +1135,36 @@ def test_name_to_key_roundtrip():
 def test_restart_counts_objects_from_earlier_run():
     n = 4096
     ad, dfs = make()
-    _store_keys(ad, [key(1), key(2), key(3, salt="t")], n)
+    try:
+        slash_key = key(4, salt="tenant/a")
+    except ValueError:
+        # Newer LMCache forbids '/' in ObjectKey.cache_salt; test distinct
+        # salts including percent-encoded literal '%2F' instead.
+        slash_key = key(4, salt="tenant%2Fa")
+    stored_input = [key(1), key(2), key(3, salt="t"), slash_key]
+    _store_keys(ad, stored_input, n)
     ad.close()
     dfs.files["/mp/not-a-key"] = bytearray(b"x" * 10)
 
-    # Before the fix a restart started at 0 bytes and these three objects
+    # Before the fix a restart started at 0 bytes and these objects
     # were never charged or evictable.
     ad, _ = make(dfs=dfs)
     assert ad.wait_scan(5)
-    assert ad.get_usage().total_bytes_used == 3 * n
+    assert ad.get_usage().total_bytes_used == 4 * n
     st = ad.report_status()["scan"]
-    assert st["state"] == "done" and st["objects"] == 3 and st["bytes"] == 3 * n
+    assert st["state"] == "done" and st["objects"] == 4 and st["bytes"] == 4 * n
     assert st["skipped"] == 1
-    assert ad.get_usage().bytes_by_cache_salt["t"] == n
+    by_salt = ad.get_usage().bytes_by_cache_salt
+    assert by_salt["t"] == n
+    assert by_salt[slash_key.cache_salt] == n
+    assert "tenant_a" not in by_salt
 
     # The eviction controller registers after construction: it must still
     # learn the keys, and deleting them must bring accounting back to 0.
     lis = _ScanListener()
     ad.register_listener(lis)
     assert sorted(_key_to_name(k) for k, _ in lis.stored) == \
-        sorted(_key_to_name(k) for k in (key(1), key(2), key(3, salt="t")))
+        sorted(_key_to_name(k) for k in stored_input)
     assert all(sz == n for _, sz in lis.stored)
 
     # Lock the original 'Qwen/Qwen3-14B' key via lookup, then pass the folded
@@ -1149,12 +1179,70 @@ def test_restart_counts_objects_from_earlier_run():
     assert len(folded_k1) == 1 and folded_k1[0].model_name == "Qwen_Qwen3-14B"
     ad.delete(folded_k1)
     assert f"/mp/{_key_to_name(key(1))}" in dfs.files
-    assert ad.get_usage().total_bytes_used == 3 * n
+    assert ad.get_usage().total_bytes_used == 4 * n
 
     ad.submit_unlock([key(1)])
     ad.delete([k for k, _ in lis.stored])
     assert ad.get_usage().total_bytes_used == 0
     assert set(dfs.files) == {"/mp/not-a-key"}
+    ad.close()
+
+
+def test_scan_alias_replacement_drops_folded_key_and_records_new_size():
+    n = 4096
+    ad, dfs = make()
+    _store_keys(ad, [key(1)], n)
+    ad.close()
+
+    ad, _ = make(dfs=dfs)
+    assert ad.wait_scan(5)
+    lis = _ScanListener()
+    ad.register_listener(lis)
+    assert len(lis.stored) == 1
+    folded_key, old_sz = lis.stored[0]
+    assert folded_key.model_name == "Qwen_Qwen3-14B" and old_sz == n
+
+    # Replacing with the original model name and a different size must drop
+    # the previously announced folded alias key and announce the new key/size.
+    lis.stored.clear()
+    lis.deleted.clear()
+    _store_keys(ad, [key(1)], 2 * n)
+    assert lis.deleted == [folded_key], lis.deleted
+    assert lis.stored == [(key(1), 2 * n)], lis.stored
+    assert ad.get_usage().total_bytes_used == 2 * n
+    ad.close()
+
+
+def test_failed_replacement_after_scan_drops_removed_object_usage():
+    n = 4096
+    ad, dfs = make()
+    _store_keys(ad, [key(1)], n)
+    ad.close()
+
+    ad, _ = make(dfs=dfs)
+    assert ad.wait_scan(5)
+    lis = _ScanListener()
+    ad.register_listener(lis)
+    assert ad.get_usage().total_bytes_used == n
+    folded_key = lis.stored[0][0]
+    lis.deleted.clear()
+
+    target_path = f"/mp/{_key_to_name(key(1))}"
+    orig_write = dfs.write_obj_from
+
+    def fail_replace(h, offset, length, src):
+        if h == target_path:
+            raise OSError("ENOSPC during replacement")
+        return orig_write(h, offset, length, src)
+
+    dfs.write_obj_from = fail_replace
+    tid = ad.submit_store_task([key(1)], [FakeObj(2 * n, b"z" * (2 * n))])
+    wait_fd(ad.get_store_event_fd())
+    res = ad.pop_completed_store_tasks()[tid]
+    assert not res.is_successful()
+    assert target_path not in dfs.files
+    assert lis.deleted == [folded_key], lis.deleted
+    assert ad.get_usage().total_bytes_used == 0
     ad.close()
 
 
