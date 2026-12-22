@@ -6,12 +6,12 @@ build-backend = "setuptools.build_meta"
 name = "lmcache-daos"
 # Single-sourced from lmcache_daos/__init__.py -- see [tool.setuptools.dynamic]
 dynamic = ["version"]
-description = "DAOS storage backends for LMCache: in-process connector, MP-mode L2 adapter, and an experimental GPU-direct backend"
+description = "DAOS storage backends for LMCache (in-process, MP-mode L2, experimental GDS) and SGLang HiCache L3"
 readme = "README.md"
 requires-python = ">=3.8"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Gluesys Co., Ltd." }]
-keywords = ["lmcache", "daos", "kv-cache", "vllm", "gpudirect"]
+keywords = ["lmcache", "sglang", "hicache", "daos", "kv-cache", "vllm", "gpudirect"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "License :: OSI Approved :: Apache Software License",

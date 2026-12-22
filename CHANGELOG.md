@@ -11,26 +11,61 @@ is doing real work.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-22
+
+The release that adds native SGLang 1.0+ HiCache L3 support (`DaosHiCacheStorage`)
+with capacity eviction and `rank_guard` fault isolation, alongside MP-mode
+read-vs-delete and ENOSPC integrity hardening.
+
 ### Added
 
 - SGLang HiCache dynamic L3 backend (`lmcache_daos/sglang_hicache.py`,
-  `DaosHiCacheStorage`) and offline unit tests (`tests/test_sglang_hicache.py`).
-  Loads into stock SGLang without upstream changes via
-  `--hicache-storage-backend dynamic` (`interface_v1: 1`) and has zero
-  dependency on `lmcache` (reuses `dfs_binding.py` only). Reads and writes
-  directly to SGLang's pinned `HostKVCache` pages on `page_first` /
-  `page_first_direct` (including multi-segment `MambaPoolHost` states), with
-  flat-page fallback for `layer_first`, deterministic per-model/layout
-  namespace directories, atomic `dfs_move` publish, byte-length verification,
+  `DaosHiCacheStorage`) and offline unit tests (`tests/test_sglang_hicache.py`,
+  wired into the CI `unit` job via lightweight ctypes stubs in
+  `tests/_sglang_stubs.py`). Loads into stock SGLang without upstream changes
+  via `--hicache-storage-backend dynamic` (`interface_v1: 1`) and has zero
+  dependency on `lmcache` (reuses `dfs_binding.py`, and `rank_guard.py` /
+  `obj_binding.py` when `rank_guard=True`). Reads and writes directly to
+  SGLang's pinned `HostKVCache` pages on `page_first` / `page_first_direct`
+  (including multi-segment `MambaPoolHost` states), with flat-page fallback for
+  `layer_first`, deterministic per-model/layout namespace directories, mandatory
+  atomic `dfs_move` publish with per-instance temp UUIDs, byte-length
+  verification, per-pool (`kv`/`mamba`) metrics (`get_stats()` -> `StorageMetrics`),
   and full `v2` multi-pool support (`batch_exists_v2` / `batch_get_v2` /
-  `batch_set_v2`). On RTX A6000 + 4-rank DAOS 2.8.0-6 (`Llama-3.1-8B-Instruct`
-  bf16), single-request cold restart reads hit 10.27 GB/s (`page_size=64`) and
-  12.96 GB/s (`page_size=256`); under 8-way concurrency over a 17.25 GB
-  working set with an 8 GB host buffer (`--hicache-host-memory-mode
-  buffer_only`), 16/16 requests complete in 2.55 s (p50 509 ms, p95 781 ms,
-  12.44 GB/s DAOS read) vs 3.17 s for tuned LMCache MP `skip_l1`. Hybrid
-  `Qwen3.8-27B-INT4` (KV + Mamba) restores both pools zero-copy at 9.02 GB/s
-  (16K TTFT 10.56 s -> 317 ms).
+  `batch_set_v2`).
+  - **Capacity cap, eviction, deferred `.trash` delete, and startup scan**:
+    optional `max_capacity_gb` / `max_capacity_bytes`, `S3FifoIndex` /
+    `CapacityIndex` (LRU) eviction (`eviction_policy`, `eviction_low_water`),
+    `<ns_dir>/.trash` deferred delete & reaper thread (`delete_grace_s`),
+    `scan_on_start` existing-object accounting, `_ns_gen` namespace-generation
+    isolation across `clear()`, and active-handle lifetime protection on `close()`.
+  - **`rank_guard` fault isolation (`rank_guard=True`)**: routes non-POSIX
+    `rd_fac=0` / `self_heal:none` containers through `S1BucketStore` +
+    `GuardedKV` with multi-segment scatter/gather (`write_segments` /
+    `read_segments` via `_BouncePool`), single-RPC atomic payload+length
+    updates (`obj_binding.build_vectors(..., single=...)`), fail-closed
+    single-snapshot reads, and 2PC replicated persistent namespace epochs
+    (PREPARE -> COMMIT with per-attempt immutable ABORT tombstones, zombie
+    `on_reap` abort confirmation, chunk spillover beyond 128 entries, and stale
+    epoch dkey reclamation).
+  - **Measured on hardware**:
+    - Single RTX A6000 + 4-rank DAOS 2.8.0-6 (`Llama-3.1-8B-Instruct` bf16):
+      cold restart reads hit 10.27 GB/s (`page_size=64`) and 12.96 GB/s
+      (`page_size=256`); under 8-way concurrency over a 17.25 GB working set
+      with an 8 GB host buffer (`--hicache-host-memory-mode buffer_only`),
+      16/16 requests complete in 2.55 s (p50 509 ms, p95 781 ms, 12.44 GB/s
+      DAOS read) vs 3.17 s for tuned LMCache MP `skip_l1`. Hybrid
+      `Qwen3.8-27B-INT4` (KV + Mamba) restores both pools zero-copy at 9.02 GB/s
+      (16K TTFT 10.56 s -> 317 ms). Live 4-rank outage (`rank_guard=True`):
+      zero crashes/hangs during rank stop, relocated prompt hit 3.4x, 8/8
+      zombies reaped (`rc=0`) on recovery with warm TTFT restored (5.2x).
+    - Two H100 NVL (94 GiB) nodes + shared 4-rank IB DAOS (`workers=32`):
+      cross-node POSIX `SX` (`Qwen3-14B`, 40 MiB/p) reaches 41.75–42.51 GB/s
+      read / 37.35–38.48 GB/s write (32K TTFT 8.6x; `C=8` 21 GB cross-node load
+      wall 10.67 s -> 1.55 s); cross-node `rank_guard=True` hits 9.33 GB/s read
+      / 7.77 GB/s write (237/237 hits, 4/4 byte-exact); `Qwen2.5-32B-Instruct`
+      (64 MiB/p) reads at 45.84 GB/s (32K 16.1x); hybrid `Qwen3.8-27B-pi-FP8`
+      restores KV + Mamba across restart at 29.44 GB/s (32K 20.0x, 4/4 match).
 - MP L2 adapter and server: LMCache 0.5.9 compatibility
   (`lmcache.v1.common.logging` fallback and `coordinator_config` forwarding),
   tested with both LMCache 0.5.7.post1 and SGLang 1.0.0 + LMCache 0.5.9.
@@ -62,9 +97,21 @@ is doing real work.
 - `tests/bench_guard_bw.py`: read and write bandwidth of the MP adapter's
   rank-guard path against DFS, with the guarded read split into its length
   fetch, bounce buffer and data fetch.
+- Long-running soak harness (`tests/soak/`): store/read/delete workload
+  that verifies every read payload against corruption and read-vs-delete races.
 
 ### Fixed
 
+- MP adapter read-vs-delete integrity: deferred deletes through a `.trash`
+  directory (`delete_grace_s=10` default, millisecond expiry timestamps,
+  `close()` waits for the reaper), serialized per-key stores/deletes so a
+  delete racing with a store is deferred rather than dropped and failed deletes
+  stay counted, and opt-in CRC-32 trailer verification on load.
+- MP adapter partial-write cleanup on ENOSPC/error: discard partially written
+  objects on store failure and order the size-setting write last so a failed
+  store cannot surface as a corrupted hit.
+- `S3FifoIndex._pick`: avoid returning duplicate victim keys across multi-pass
+  eviction sweeps.
 - MP adapter with `"rank_guard": true`: loads ran at a fraction of DFS
   bandwidth and missed under load. `GuardedKV` allocated its private bounce
   buffer per key with `(c_char * n)()`, which zero-fills under the GIL (95 ms
