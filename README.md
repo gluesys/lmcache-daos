@@ -35,7 +35,8 @@ vLLM·LMCache 상류를 고치지 않는다 — `plugin://` 스킴과 `remote_st
 | 모드 | 상태 | 무엇을 뜻하나 |
 |---|---|---|
 | in-process (`DaosConnector`) | **지원** | stock DAOS 클라이언트로 동작. 설정 형식과 온디스크 포맷(v1)을 유지한다 |
-| MP (`lmcache_daos.mp`) | **지원** | 위와 같음. 추가 빌드 없음 |
+| MP (`lmcache_daos.mp`) | **지원** | 위와 같음. 추가 빌드 없음 (vLLM·SGLang 1.0 MP 지원) |
+| SGLang HiCache (`lmcache_daos.sglang_hicache`) | **지원** | stock SGLang `--hicache-storage-backend dynamic` 직결. LMCache 불필요, 추가 빌드 없음 |
 | GDS (`DaosGdsBackend`) | ⚠️ **실험적(experimental)** | 아래 조건이 해소될 때까지 운영에 쓰지 말 것 |
 
 GDS 를 실험적으로 두는 이유는 성능이 아니라 **의존성과 검증 범위**다.
@@ -279,7 +280,27 @@ vllm serve <model> --kv-transfer-config '{"kv_connector":"DaosMPConnector",
 - **키 네임스페이스가 in-process 와 호환되지 않는다.** MP 모드는 서버가 blake3 로 토큰
   해시를 계산한다. `root`(위 예의 `/mp`)로 컨테이너 안에서 분리해 두는 것이 안전하다.
 - 파일 프레이밍도 다르다 — fs 어댑터처럼 **raw 페이로드만** 쓰고 절단 판정은 크기 비교로
-  한다(`verify_size`). 쓰기는 tmp → `dfs_sys_rename`.
+  한다(`verify_size`).
+- **삭제는 지연 삭제다**(`delete_grace_s`, 기본 10 초). 다른 캐시 서버가 객체를 지우는
+  순간과 읽기가 겹치면 DAOS 는 요청한 길이를 전부 돌려주면서 1 MiB 조각을 0 으로 채운다
+  (읽기가 조각별 fetch 이고 스냅샷이 없어서다. 2.8.0·2.8.1, 복제 여부 무관).
+  **방금 쓴 객체에서만 관찰됐다**: 쓴 지 1 초 미만이면 겹친 읽기 약 1,000 회에 1 회,
+  1 초면 약 3,000 회에 1 회, 3 초 이상은 28,800 회 중 0 회(해태, 나이마다 같은 쓰기
+  부하). 나이가 왜 영향을 주는지는 밝히지 못했다. eviction 은 보통 그보다 훨씬 오래된
+  객체를 지우므로 좁은 경우지만, 나면 틀린 내용이 hit 으로 들어오고 막는 비용이 load
+  경로에 없다. 그래서 `delete()` 는 객체를 `<root>/.trash` 로 **이름만 바꾸고**, 유예가
+  지난 뒤 회수 스레드가 지운다. 읽던 쪽은 끝까지 온전히 읽고, 이후 여는 쪽은 miss 다.
+  해태 실측(어댑터 2개, 방금 store 한 키로 load 와 delete 경쟁): 바로 지우면 4,800 회 중 틀린 hit 2~4 건,
+  지연 삭제는 19,200 회 중 0 건, load 처리량 차이 없음.
+  - 공간은 유예 시간만큼 늦게 돌아온다. 휴지통 항목 이름에 시각이 들어 있어 어느 서버든
+    (재시작한 서버도) 기한이 지난 것을 치운다.
+  - **같은 `root` 를 쓰는 모든 서버가 이 버전이어야 한다.** 한 대라도 바로 지우면 나머지
+    서버의 읽기가 다시 위험해진다. 운영자가 캐시 디렉터리를 직접 지우는 것도 같다.
+  - `rank_guard` 에는 적용되지 않는다.
+- `verify_checksum`(기본 끔): 페이로드 뒤에 16바이트 트레일러(표식·CRC-32·길이)를 붙이고
+  CRC 가 맞을 때만 hit 으로 한다. 외부에서 직접 지울 수 있는 컨테이너용. load 처리량
+  −3 ~ −35 %(16 ~ 1 스레드, zlib-ng 기준). 두 레이아웃은 크기가 달라 같은 `root` 의 서버는
+  값이 같아야 한다.
 - 기동 시 모든 타깃에 SX 프로브로 연결을 미리 맺는다(`probe_chunks`, 기본 64). 이것이
   없으면 store 직후 첫 대용량 load 가 ~15 s 멈추는 현상이 난다.
 
@@ -360,6 +381,58 @@ python -c "import lmcache.cuda_ops"                            # ImportError 가
 두 vLLM 인스턴스가 한 서버를 공유하는 예시는 `run_vllm_mp2_c5.sh` 다.
 설계·계약·측정 결과는 [`doc/MP-MODE-PLAN.md`](doc/MP-MODE-PLAN.md) 와
 [`deploy/README.md`](deploy/README.md) §11 에 있다.
+
+### SGLang HiCache (`dynamic` 백엔드)
+
+SGLang 1.0+ 에서 LMCache 프로세스 없이 HiCache L3 로 DAOS 를 직접 붙이는 경로다
+(`lmcache_daos/sglang_hicache.py`). `dfs_binding.py` 만 사용하며 SGLang 상류를 수정하지
+않는다.
+
+```bash
+export PYTHONHASHSEED=0
+python3 -m sglang.launch_server \
+    --model-path <model> --page-size 256 \
+    --enable-hierarchical-cache --hicache-size 8 \
+    --hicache-host-memory-mode buffer_only \
+    --hicache-write-policy write_through \
+    --hicache-mem-layout page_first_direct \
+    --hicache-storage-prefetch-policy wait_complete \
+    --hicache-storage-backend dynamic \
+    --hicache-storage-backend-extra-config '{
+        "backend_name": "daos",
+        "module_path": "lmcache_daos.sglang_hicache",
+        "class_name": "DaosHiCacheStorage",
+        "interface_v1": 1,
+        "pool": "<pool>",
+        "container": "<cont>",
+        "root": "/sgl-hicache",
+        "workers": 16
+    }'
+```
+
+- **워킹셋 > 호스트 DRAM 이면 `--hicache-host-memory-mode buffer_only` 를 권장한다.**
+  기본 `cache` 모드는 저장과 prefetch 가 호스트 L2 용량(prefetch 한도 0.5×)에 묶인다.
+- `page_first` / `page_first_direct` 에서는 SGLang pinned `HostKVCache` 페이지(하이브리드
+  모델의 `MambaPoolHost` 다중 세그먼트 포함)와 DAOS 사이에 중간 복사 없이 직접 I/O 한다.
+- **용량 상한·축출·지연 삭제(선택)**: `extra_config` 에 `max_capacity_gb`(또는 `max_capacity_bytes`,
+  기본 `0` = 무제한), `eviction_policy`(`"s3fifo"` 기본 / `"lru"`), `eviction_low_water`(기본 `0.9`),
+  `delete_grace_s`(기본 `10.0`, `<ns_dir>/.trash` 지연 삭제 후 회수), `scan_on_start`(기본 `true`,
+  기동 시 기존 객체 회계)를 지정할 수 있다. MP 모드와 동일하게 `.trash` 지연 삭제를 쓰므로
+  읽기 중 객체가 즉시 제거되지 않으며, 같은 네임스페이스를 공유하는 모든 작성자가 지연 삭제를
+  유지해야 한다.
+- **rank_guard 장애 격리(선택)**: `rd_fac=0` / `self_heal:none` 비-POSIX 컨테이너에서는
+  `extra_config` 에 `"rank_guard": true` 를 켜면 DFS 대신 `GuardedKV` / `S1BucketStore` 경로
+  (요청별 데드라인·rank별 서킷 브레이커·프라이빗 바운스 버퍼)로 동작해, 서버 노드 중단 시
+  호스트 KV 풀 오염이나 워커 교착 없이 해당 rank 샤드만 miss 로 감쇄한다. 세부 튜닝 키는
+  MP 어댑터와 동일한 `guard_buckets`, `guard_deadline`, `guard_write_deadline`, `guard_min_bw`,
+  `guard_max_open`, `guard_oclass`, `guard_relocate`, `guard_relocate_budget_gb`,
+  `guard_space_poll`, `guard_admit_new_at`, `guard_admit_all_at`, `guard_punch_hold`,
+  `guard_bounce_max_gb` 를 지원한다(`rank_guard` 에서는 `delete_grace_s` 와 `scan_on_start` 가
+  적용되지 않는다).
+- `lmcache_daos.mp.server` 도 LMCache 0.5.9 + SGLang `--enable-lmcache` 로 동작하지만,
+  SGLang 1.0.0 과 LMCache 0.5.9 간 `grpcio`/`protobuf`/`opentelemetry`/`numpy` 의존성 충돌이
+  있고 동시 부하(`C=8`, 17.25 GB / 8 GB DRAM)에서도 HiCache `buffer_only` 가 더 빠르다
+  (wall 2.55 s 대 3.17 s, p95 781 ms 대 1161 ms, DAOS 읽기 12.44 GB/s).
 
 ### GDS 모드 (GPU-direct) — ⚠️ 실험적
 

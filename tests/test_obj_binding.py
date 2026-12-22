@@ -121,6 +121,19 @@ def folding():
     ck("keepalive holds every referenced object", len(keep) == 40 * 4,
        "(%d)" % len(keep))
 
+    # Mixed array + single akeys in one atomic update call.
+    pbuf = ctypes.create_string_buffer(b"Z" * 64, 64)
+    lbuf = ctypes.create_string_buffer(b"\x40\x00\x00\x00\x00\x00\x00\x00", 8)
+    miods, msgls, mn, _mkeep = ob.build_vectors(
+        [(b"d", pbuf, 64), (b"n", lbuf, 8)], single=(False, True)
+    )
+    ck("mixed vectors: array payload + single length in one call",
+       mn == 2
+       and miods[0].iod_type == ob.DAOS_IOD_ARRAY and miods[0].iod_size == 1
+       and bool(miods[0].iod_recxs) and miods[0].iod_recxs[0].rx_nr == 64
+       and miods[1].iod_type == ob.DAOS_IOD_SINGLE and miods[1].iod_size == 8
+       and not bool(miods[1].iod_recxs))
+
 
 def main():
     print("== daos_obj ABI ==")

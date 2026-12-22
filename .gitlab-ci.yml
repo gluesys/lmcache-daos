@@ -67,6 +67,17 @@ unit:
     # Reuse statistics (DAOS_REUSE_STATS) on a fake clock: which misses a lower
     # tier would have served, and how long after eviction.
     - python3 tests/test_reuse_stats.py
+    # SGLang HiCache dynamic DAOS backend against an in-memory FakeDfs: direct
+    # zero-copy / staged I/O, atomic publish, temp-object collision & cleanup,
+    # v2 hybrid pools, and MLA rank gating (uses stdlib ctypes-backed stubs
+    # when torch/sglang are absent from the runner image).
+    - python3 tests/test_sglang_hicache.py -v
+    # The soak harness against an in-memory store. It plants each fault the
+    # harness exists to catch (a flipped byte, another object's bytes, a store
+    # that lied about being whole, a call that never returns, a full pool) and
+    # checks the run says FAILED and names it. The harness itself only ever
+    # runs by hand on a cluster, so this is the one place its verdict is tested.
+    - python3 tests/soak/test_soak_unit.py
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == "main"

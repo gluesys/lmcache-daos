@@ -57,7 +57,10 @@ def main(argv=None) -> None:
         _ec.time = _FastTick()
     if os.environ.get("DAOS_MP_TRACE", "") == "1":
         import time as _time
-        from lmcache.logging import init_logger
+        try:
+            from lmcache.v1.common.logging import init_logger
+        except ImportError:
+            from lmcache.logging import init_logger
         from lmcache.v1.distributed import l1_manager as _l1
 
         _log = init_logger("lmcache_daos.mp.trace")
@@ -88,11 +91,14 @@ def main(argv=None) -> None:
     mp_config = mp_server.parse_args_to_mp_server_config(args)
     storage_manager_config = mp_server.parse_args_to_config(args)
     obs_config = mp_server.parse_args_to_observability_config(args)
-    mp_server.run_cache_server(
+    run_kwargs = dict(
         mp_config=mp_config,
         storage_manager_config=storage_manager_config,
         obs_config=obs_config,
     )
+    if hasattr(mp_server, "parse_args_to_coordinator_config"):
+        run_kwargs["coordinator_config"] = mp_server.parse_args_to_coordinator_config(args)
+    mp_server.run_cache_server(**run_kwargs)
 
 
 if __name__ == "__main__":
