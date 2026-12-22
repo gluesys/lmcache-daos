@@ -139,9 +139,17 @@ _DELETE = object()
 _STORE_FAILED_REMOVED = -2
 
 
+# Explicit tag for percent-encoded cache_salt (used ONLY when cache_salt
+# contains '/'). ObjectKey forbids '@' in its string fields, so a 6-part
+# name ``model@rank@group@chunk@s1@<encoded>`` is disjoint from all 4-part
+# and 5-part legacy names: pre-existing objects whose cache_salt contains
+# literal '%' (e.g. ``a%25b``) keep their exact 5-part filename and stay
+# lookup-, scan-, and delete-compatible across upgrades.
+_SALT_ENC_TAG = "s1"
+
+
 def _encode_salt(salt: str) -> str:
-    """Reversible encoding for cache_salt so '/' never enters DFS names and
-    'tenant/a' stays distinct from 'tenant_a' across restarts."""
+    """Reversible encoding for cache_salt values containing '/'."""
     return salt.replace("%", "%25").replace("/", "%2F")
 
 
@@ -160,7 +168,9 @@ def _key_to_name(key: ObjectKey) -> str:
         f"{_SEP}{key.chunk_hash.hex()}"
     )
     if key.cache_salt:
-        return f"{base}{_SEP}{_encode_salt(key.cache_salt)}"
+        if "/" in key.cache_salt:
+            return f"{base}{_SEP}{_SALT_ENC_TAG}{_SEP}{_encode_salt(key.cache_salt)}"
+        return f"{base}{_SEP}{key.cache_salt}"
     return base
 
 
@@ -168,33 +178,59 @@ def _name_to_key(name: str) -> Optional[ObjectKey]:
     """Inverse of :func:`_key_to_name`, or None for anything that is not a key
     (the warm-up probe, ``.trash``, a stray file).
 
-    ``cache_salt`` is percent-encoded for ``%`` and ``/`` so salts containing
-    ``/`` round-trip losslessly into ``bytes_by_cache_salt``. The model-name
-    ``/`` -> ``_`` fold is not reversible, so a model id such as
-    ``Qwen/Qwen3-14B`` comes back as ``Qwen_Qwen3-14B``. That key still maps
-    to the same object (``_key_to_name`` of it is the same name), and locks,
-    in-flight stores, and accounting are keyed by physical DFS name (with the
-    announced ``ObjectKey`` retained alongside its size) so the folded alias
-    and the live key coordinate cleanly. What it loses is recency -- a live
-    request touches the real key, not this alias -- so a pre-existing object
-    is evicted in scan order, before anything stored or touched since the start.
+    4-part and 5-part names are the original wire format (no salt, or plain
+    ``cache_salt`` without ``/``), kept verbatim so pre-existing objects --
+    including salts with literal ``%`` such as ``a%25b`` -- remain directly
+    addressable across upgrades. When ``cache_salt`` contains ``/`` (older
+    LMCache releases), :func:`_key_to_name` writes a distinct 6-part name
+    tagged with ``s1`` and percent-encodes ``%`` and ``/`` so ``tenant/a``
+    stays distinct from ``tenant_a`` and round-trips losslessly into
+    ``bytes_by_cache_salt``.
+
+    The model-name ``/`` -> ``_`` fold is not reversible, so a model id such
+    as ``Qwen/Qwen3-14B`` comes back as ``Qwen_Qwen3-14B``. That key still
+    maps to the same object (``_key_to_name`` of it is the same name), and
+    locks, in-flight stores, and accounting are keyed by physical DFS name
+    (with the announced ``ObjectKey`` retained alongside its size) so the
+    folded alias and the live key coordinate cleanly. What it loses is
+    recency -- a live request touches the real key, not this alias -- so a
+    pre-existing object is evicted in scan order, before anything stored or
+    touched since the start.
     """
     parts = name.split(_SEP)
-    if len(parts) not in (4, 5) or not parts[0]:
+    if len(parts) not in (4, 5, 6) or not parts[0]:
         return None
+    if len(parts) == 5:
+        salt = parts[4]
+        if not salt or "/" in salt:
+            return None
+    elif len(parts) == 6:
+        if parts[4] != _SALT_ENC_TAG:
+            return None
+        salt = _decode_salt(parts[5])
+        if "/" not in salt or _encode_salt(salt) != parts[5]:
+            return None
+    else:
+        salt = ""
     try:
         rank = int(parts[1], 16)
         group = int(parts[2], 16)
         chunk = bytes.fromhex(parts[3])
-        return ObjectKey(
+        key = ObjectKey(
             chunk_hash=chunk,
             model_name=parts[0],
             kv_rank=rank,
             object_group_id=group,
-            cache_salt=_decode_salt(parts[4]) if len(parts) == 5 else "",
+            cache_salt=salt,
         )
     except ValueError:
         return None
+    # Guarantee canonical round-trip: every accepted physical DFS name must
+    # map back to itself via _key_to_name(key) so lookup, delete, and
+    # listener replay always target the exact physical file.
+    if _key_to_name(key) != name:
+        return None
+    return key
 
 
 def _expected_bytes(layout: Optional[MemoryLayoutDesc]) -> Optional[int]:
@@ -646,7 +682,7 @@ class DaosL2Adapter(L2AdapterInterface):
         self._scan_lock = threading.Lock()
         self._scan_seen: Optional[set] = None
         self._scan_published = True
-        self._scanned: Optional[tuple] = None
+        self._scanned: Optional[List[str]] = None
         self._scan_thread: Optional[threading.Thread] = None
         self._scan_close_timeout_s = 30.0
         self._dfs_close_lock = threading.Lock()
@@ -848,12 +884,13 @@ class DaosL2Adapter(L2AdapterInterface):
                         i for i, n in enumerate(names)
                         if n not in seen and n not in self._announced
                     ]
+                    pub_names = [names[i] for i in keep]
                     pub_keys = [keys[i] for i in keep]
                     pub_sizes = [sizes_out[i] for i in keep]
                     if state != "aborted":
                         for idx in keep:
                             self._announced[names[idx]] = (keys[idx], sizes_out[idx])
-                        self._scanned = (pub_keys, pub_sizes)
+                        self._scanned = pub_names
                 if state != "aborted" and pub_keys:
                     # Under _scan_lock (not _lock) so register_listener()
                     # cannot slip in between: every listener gets these keys
@@ -894,12 +931,12 @@ class DaosL2Adapter(L2AdapterInterface):
         """Register, and replay surviving scanned keys if the scan already finished."""
         with self._scan_lock:
             super().register_listener(listener)
-            if self._scanned and self._scanned[0]:
+            if self._scanned:
                 with self._lock:
                     live = [
-                        self._announced[_key_to_name(k)]
-                        for k, _ in zip(*self._scanned)
-                        if _key_to_name(k) in self._announced
+                        self._announced[name]
+                        for name in self._scanned
+                        if name in self._announced
                     ]
                 if live:
                     ks, szs = map(list, zip(*live))

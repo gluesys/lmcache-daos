@@ -1103,18 +1103,23 @@ def test_name_to_key_roundtrip():
     from types import SimpleNamespace
 
     for k in (key(1), key(2, salt="tenant-a"), key(3, salt="tenant_a"),
-              key(4, salt="a%25b"),
+              key(4, salt="a%25b"), key(5, salt="a%b"), key(6, salt="s1"),
               ObjectKey(chunk_hash=b"\x07" * 32, model_name="m", kv_rank=0x1234,
                         object_group_id=3)):
         name = _key_to_name(k)
         assert "/" not in name, name
         back = _name_to_key(name)
-        assert _key_to_name(back) == name
+        assert back is not None and _key_to_name(back) == name
         assert (back.kv_rank, back.object_group_id, back.chunk_hash, back.cache_salt) == \
             (k.kv_rank, k.object_group_id, k.chunk_hash, k.cache_salt)
+    # Plain salts without '/' keep the exact 5-part legacy format verbatim.
+    assert _key_to_name(key(4, salt="a%25b")).endswith("@a%25b")
+    assert _key_to_name(key(5, salt="a%b")).endswith("@a%b")
+    assert _key_to_name(key(6, salt="s1")).endswith("@s1")
     # Older LMCache builds permitted '/' in cache_salt (newer LMCache rejects it
-    # in ObjectKeyIdentity.__post_init__): verify percent-encoding stays
-    # lossless and never collides 'tenant/a' with 'tenant_a'.
+    # in ObjectKeyIdentity.__post_init__): verify the distinct 6-part 's1'
+    # format stays lossless and never collides 'tenant/a' with 'tenant_a' or
+    # 'a%25/b' with 'a%25b'.
     slash_stub = SimpleNamespace(
         chunk_hash=bytes([3]) * 32,
         model_name="Qwen/Qwen3-14B",
@@ -1123,12 +1128,25 @@ def test_name_to_key_roundtrip():
         cache_salt="tenant/a",
     )
     slash_name = _key_to_name(slash_stub)
-    assert "/" not in slash_name and slash_name.endswith("@tenant%2Fa")
+    assert "/" not in slash_name and slash_name.endswith("@s1@tenant%2Fa")
     assert slash_name != _key_to_name(key(3, salt="tenant_a"))
     assert _decode_salt(slash_name.rsplit("@", 1)[1]) == "tenant/a"
+    slash_pct_stub = SimpleNamespace(
+        chunk_hash=bytes([4]) * 32,
+        model_name="Qwen/Qwen3-14B",
+        kv_rank=0,
+        object_group_id=0,
+        cache_salt="a%25/b",
+    )
+    slash_pct_name = _key_to_name(slash_pct_stub)
+    assert slash_pct_name.endswith("@s1@a%2525%2Fb")
+    assert _decode_salt(slash_pct_name.rsplit("@", 1)[1]) == "a%25/b"
     # '/' is folded, so the model comes back folded (same object, see docstring)
     assert _name_to_key(_key_to_name(key(1))).model_name == "Qwen_Qwen3-14B"
-    for junk in (".daos-l2-probe.123", ".trash", "a@b", "m@zz@0@00", "m@0@0@0g", "@0@0@00"):
+    for junk in (".daos-l2-probe.123", ".trash", "a@b", "m@zz@0@00", "m@0@0@0g",
+                 "@0@0@00", "m@0@0@00", "m@00000000@0@00@",
+                 "m@00000000@0@00@s1@tenant_a", "m@00000000@0@00@s1@tenant%2fa",
+                 "m@00000000@0@00@v2@tenant%2Fa"):
         assert _name_to_key(junk) is None, junk
 
 
@@ -1139,24 +1157,33 @@ def test_restart_counts_objects_from_earlier_run():
         slash_key = key(4, salt="tenant/a")
     except ValueError:
         # Newer LMCache forbids '/' in ObjectKey.cache_salt; test distinct
-        # salts including percent-encoded literal '%2F' instead.
+        # salts including literal '%2F' instead.
         slash_key = key(4, salt="tenant%2Fa")
     stored_input = [key(1), key(2), key(3, salt="t"), slash_key]
     _store_keys(ad, stored_input, n)
     ad.close()
+    # Pre-existing legacy object whose literal cache_salt contains '%',
+    # placed directly in DFS without going through _store_keys().
+    legacy_pct_key = key(5, salt="a%25b")
+    legacy_pct_name = (
+        f"Qwen_Qwen3-14B@00000000@0@{legacy_pct_key.chunk_hash.hex()}@a%25b"
+    )
+    dfs.files[f"/mp/{legacy_pct_name}"] = bytearray(b"p" * n)
     dfs.files["/mp/not-a-key"] = bytearray(b"x" * 10)
+    expected_keys = stored_input + [legacy_pct_key]
 
     # Before the fix a restart started at 0 bytes and these objects
     # were never charged or evictable.
     ad, _ = make(dfs=dfs)
     assert ad.wait_scan(5)
-    assert ad.get_usage().total_bytes_used == 4 * n
+    assert ad.get_usage().total_bytes_used == 5 * n
     st = ad.report_status()["scan"]
-    assert st["state"] == "done" and st["objects"] == 4 and st["bytes"] == 4 * n
+    assert st["state"] == "done" and st["objects"] == 5 and st["bytes"] == 5 * n
     assert st["skipped"] == 1
     by_salt = ad.get_usage().bytes_by_cache_salt
     assert by_salt["t"] == n
     assert by_salt[slash_key.cache_salt] == n
+    assert by_salt["a%25b"] == n
     assert "tenant_a" not in by_salt
 
     # The eviction controller registers after construction: it must still
@@ -1164,26 +1191,28 @@ def test_restart_counts_objects_from_earlier_run():
     lis = _ScanListener()
     ad.register_listener(lis)
     assert sorted(_key_to_name(k) for k, _ in lis.stored) == \
-        sorted(_key_to_name(k) for k in stored_input)
+        sorted(_key_to_name(k) for k in expected_keys)
     assert all(sz == n for _, sz in lis.stored)
 
-    # Lock the original 'Qwen/Qwen3-14B' key via lookup, then pass the folded
-    # alias ('Qwen_Qwen3-14B') from the scan listener to delete(): the lock
-    # must protect the shared physical DFS object until submit_unlock().
+    # Pre-existing '@a%25b' object must remain a lookup HIT under
+    # key(..., salt="a%25b"), and locking the original 'Qwen/Qwen3-14B' key
+    # must protect its physical DFS object against delete() of the folded
+    # scan alias ('Qwen_Qwen3-14B') until submit_unlock().
     layout = MemoryLayoutDesc(shapes=[torch.Size([n // 2])], dtypes=[torch.float16])
-    tid = ad.submit_lookup_and_lock_task([key(1)], layout)
+    tid = ad.submit_lookup_and_lock_task([key(1), legacy_pct_key], layout)
     bm = wait_result(ad.query_lookup_and_lock_result, tid, ad.get_lookup_and_lock_event_fd())
-    assert bm.test(0)
+    assert bm.test(0) and bm.test(1)
 
     folded_k1 = [k for k, _ in lis.stored if _key_to_name(k) == _key_to_name(key(1))]
     assert len(folded_k1) == 1 and folded_k1[0].model_name == "Qwen_Qwen3-14B"
     ad.delete(folded_k1)
     assert f"/mp/{_key_to_name(key(1))}" in dfs.files
-    assert ad.get_usage().total_bytes_used == 4 * n
+    assert ad.get_usage().total_bytes_used == 5 * n
 
-    ad.submit_unlock([key(1)])
+    ad.submit_unlock([key(1), legacy_pct_key])
     ad.delete([k for k, _ in lis.stored])
     assert ad.get_usage().total_bytes_used == 0
+    assert f"/mp/{legacy_pct_name}" not in dfs.files
     assert set(dfs.files) == {"/mp/not-a-key"}
     ad.close()
 
