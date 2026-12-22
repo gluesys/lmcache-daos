@@ -97,7 +97,7 @@ read-vs-delete and ENOSPC integrity hardening.
 - `tests/bench_guard_bw.py`: read and write bandwidth of the MP adapter's
   rank-guard path against DFS, with the guarded read split into its length
   fetch, bounce buffer and data fetch.
-- Long-running soak harness (`test/soak-harness`): store/read/delete workload
+- Long-running soak harness (`tests/soak/`): store/read/delete workload
   that verifies every read payload against corruption and read-vs-delete races.
 
 ### Fixed
