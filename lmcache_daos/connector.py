@@ -966,14 +966,43 @@ class DaosConnector(RemoteConnector):
             return header, buf.from_buffer(view), n
         return header, buf.from_buffer_copy(view), n
 
+    # The header is what makes an object a hit, so it is written last.
+    #
+    # Written first, it opened a window on the first store of a key: a reader
+    # on another process sees a valid header while the payload is still on its
+    # way. A DAOS byte-array read is a fetch followed by a separate size query
+    # (dc_array.c, check_short_read_cb) and the two do not share a snapshot, so
+    # when the payload lands in between, the fetch has seen nothing and the
+    # size says the bytes are inside the file: the read returns the full
+    # length, zero-filled. Every length check in _get_sync passes and zeros go
+    # out as KV. Measured on cxl2 (DAOS 2.8.0 servers, 2.8.2 client, rd_fac 0
+    # and 3) with tests/test_first_store_race.py: header first, 19 of 20 runs
+    # read a zero payload at 128 KiB and 6 of 6 at 4 MiB with a single writer
+    # (there the zeros also come a chunk at a time); header last, none in 60
+    # and none in 12.
+    #
+    # With the header last, a reader that arrives early finds zeros where the
+    # prefix should be, which _get_sync reports as a miss, and by the time the
+    # header is visible the payload write has already returned. A writer
+    # killed in between leaves a payload with no header: also a miss, and the
+    # next store of the key completes it.
+    #
+    # DAOS_UNSAFE_HEADER_FIRST=1 restores the old order, only to reproduce.
+    _HEADER_FIRST = os.environ.get("DAOS_UNSAFE_HEADER_FIRST") == "1"
+
     def _put_sync(self, addr, header, src, n):
         if self._raw:
             return self._put_raw(addr, header, src, n)
         obj = self._dfs.open_rdwr_create(addr)
         try:
             hdr = (ctypes.c_char * len(header)).from_buffer_copy(header)
-            self._dfs.write_obj_from(obj, 0, len(header), hdr)   # tiny (~36 B)
-            self._dfs.write_obj_from(obj, len(header), n, src)   # bulk, no copy
+            if self._HEADER_FIRST:
+                self._dfs.write_obj_from(obj, 0, len(header), hdr)
+                self._dfs.write_obj_from(obj, len(header), n, src)
+            else:
+                # Payload first, header last: see _HEADER_FIRST.
+                self._dfs.write_obj_from(obj, len(header), n, src)  # bulk, no copy
+                self._dfs.write_obj_from(obj, 0, len(header), hdr)  # tiny (~36 B), seals
         finally:
             self._dfs.close_obj(obj)
         self._stat("written", addr, n)
@@ -1508,6 +1537,10 @@ class DaosConnector(RemoteConnector):
             if len(hdr) < ps:
                 return None                      # empty or mid-prefix
             meta_len, payload_len = serde.parse_prefix(hdr[:ps])
+            if meta_len == 0 or payload_len == 0:
+                # Zeros where the prefix should be: the payload is there (or
+                # on its way) and the header, which is written last, is not.
+                return None
             if meta_len <= len(hdr) - ps:
                 meta_bytes = hdr[ps:ps + meta_len]
             else:

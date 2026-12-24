@@ -11,6 +11,24 @@ is doing real work.
 
 ## [Unreleased]
 
+### Fixed
+
+- In-process connector (`DaosConnector`, DFS path): a lookup racing the first
+  store of a key on another process could be answered with a payload of the
+  right length and all zeros, or zero-filled a chunk at a time, and it went out
+  as a hit. The object was written header first, and a DAOS byte-array read is
+  a fetch followed by a separate size query: with the header visible and the
+  payload landing between the two, the hole is zero-filled and returned whole.
+  The payload is now written first and the header last, and a prefix of zeros
+  reads as a miss. On-disk format unchanged. `tests/test_first_store_race.py`
+  reproduces it (`DAOS_UNSAFE_HEADER_FIRST=1` restores the old order);
+  `tests/test_torn_object.py` covers the two states a writer killed between the
+  writes now leaves. Objects stored by concurrent writers with *different*
+  content for one key can still mix a chunk at a time; LMCache keys are a hash
+  of the token prefix, so competing writers carry the same bytes. MP mode
+  (`mp/l2_adapter.py`) already sealed its objects with the last write and is
+  not affected.
+
 ## [0.3.0] - 2026-12-22
 
 The release that adds native SGLang 1.0+ HiCache L3 support (`DaosHiCacheStorage`)

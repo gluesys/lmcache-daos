@@ -79,6 +79,8 @@ def get_sync(dfs, path, backend):
         if len(hdr) < ps:
             return None
         meta_len, payload_len = serde.parse_prefix(hdr[:ps])
+        if meta_len == 0 or payload_len == 0:
+            return None                  # no header yet: it is written last
         if meta_len <= len(hdr) - ps:
             meta_bytes = hdr[ps:ps + meta_len]
         else:
@@ -115,14 +117,16 @@ try:
     hdrbuf = ctypes.create_string_buffer(HDR, len(HDR))
     payload = ctypes.create_string_buffer(bytes([0xA7]) * SZ, SZ)
 
-    def write_truncated(path, total):
-        """Write the first `total` bytes of a well-formed object."""
-        blob = (HDR + bytes([0xA7]) * SZ)[:total]
+    def write_truncated(path, total, start=0):
+        """Write bytes [start, total) of a well-formed object. ``start`` past
+        the header is what a writer killed before its last write leaves: the
+        connector stores the payload first and the header last."""
+        blob = (HDR + bytes([0xA7]) * SZ)[start:total]
         b = ctypes.create_string_buffer(blob, len(blob)) if blob else None
         o = d.open_rdwr_create(path)
         try:
             if b is not None:
-                d.write_obj_from(o, 0, len(blob), b)
+                d.write_obj_from(o, start, len(blob), b)
         finally:
             d.close_obj(o)
 
@@ -134,10 +138,13 @@ try:
         ("header only",       len(HDR),             "miss"),
         ("half payload",      len(HDR) + SZ // 2,   "miss"),
         ("one byte short",    len(HDR) + SZ - 1,    "miss"),
+        # the states the payload-first write order can leave behind
+        ("payload, no hdr",   len(HDR) + SZ,        "miss", len(HDR)),
+        ("half pl, no hdr",   len(HDR) + SZ // 2,   "miss", len(HDR)),
     ]
-    for name, total, expect in cases:
-        path = f"/torn_{name.replace(' ', '_')}"
-        write_truncated(path, total)
+    for name, total, expect, *rest in cases:
+        path = f"/torn_{name.replace(' ', '_').replace(',', '')}"
+        write_truncated(path, total, *rest)
         backend = StubBackend(SZ)
         try:
             got = get_sync(d, path, backend)
