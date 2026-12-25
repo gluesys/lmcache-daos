@@ -295,7 +295,7 @@ CUDA 13.3, torch 2.11.0+cu130) / DAOS 2.9.100 서버 4 rank (.41 rank0·1, .42 r
 | T3 | 플러그인 라우팅 (`CreateConnector` 경유) + `daos://` 거부 | PASS |
 | T4 | 부분 저장(잘린) 객체 6개 절단 지점 → 오탐 hit 없이 miss | PASS |
 | T5 | 동일 키 동시 writer 40라운드 × 6 writer, blend 검출 | PASS |
-| T5b | 첫 저장과 경합하는 읽기(지연 없는 reader 포함), 0 본문·섞임 검출 | PASS (헤더 먼저 쓰던 때: 20회 중 19회 실패) |
+| T5b | 첫 저장과 경합하는 읽기(지연 없는 reader 포함). writer 는 같은 본문을 쓰고, 읽기는 miss 또는 그 본문이어야 한다. 서로 다른 본문의 청크 단위 섞임은 `DISTINCT_PAYLOADS=1` 진단으로만 본다 | PASS (헤더 먼저 쓰던 때: 128 KiB 16회 중 16회 실패) |
 | T6 | 독립 replica 2개의 공유 L2 재사용 + 동시 read | PASS |
 | T7 | `list()` 열거 + `remove_sync()` 삭제 (플러그인 래퍼 경유 포함) | PASS |
 | T8 | `batched_get`/`batched_put` + 상속된 prefix 의미 | PASS |

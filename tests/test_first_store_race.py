@@ -18,8 +18,16 @@ the payload lands between the two, the fetch saw nothing and the size says the
 range is inside the file, so the hole is zero-filled and returned whole
 (connector.py, ``_HEADER_FIRST``).
 
-Each writer stores a distinct pattern, as in T5, so the three bad outcomes can
-be told apart: zeros, a blend of two writers, or anything else.
+Every writer stores the same bytes, which is the contract the connector is
+used under: a key names a prefix, so two stores of one key carry one payload.
+A racing read must then be a miss or exactly those bytes, whatever the payload
+size.
+
+``DISTINCT_PAYLOADS=1`` gives each writer its own pattern instead, as T5 does.
+That is a diagnostic, not part of the pass criterion: a payload spanning more
+than one DFS chunk (1 MiB) can then come back as whole chunks from different
+writers, which the write order does not and cannot prevent. Such blends are
+counted and printed; zeros or bytes from no writer still fail.
 
     DAOS_TEST_POOL=<pool> DAOS_TEST_CONT=<cont> python3 tests/test_first_store_race.py
 
@@ -38,6 +46,7 @@ CONT = os.environ.get("DAOS_TEST_CONT", "lmcache_nvme")
 WRITERS = int(os.environ.get("WRITERS", "6"))
 ROUNDS = int(os.environ.get("ROUNDS", "40"))
 PAYLOAD_KB = int(os.environ.get("PAYLOAD_KB", "128"))
+DISTINCT = os.environ.get("DISTINCT_PAYLOADS") == "1"
 
 
 def main():
@@ -81,25 +90,30 @@ def main():
         v[:n] = bytes((i * 31 + seed) & 0xFF for i in range(n))
         return mo, bytes(v[:n])
 
+    def seed_of(w):
+        return 17 * w + 3 if DISTINCT else 3
+
     patterns = []
     for w in range(WRITERS):
-        mo, pat = fresh_obj(17 * w + 3)
+        mo, pat = fresh_obj(seed_of(w))
         patterns.append(pat)
         mo.ref_count_down()
     nbytes = len(patterns[0])
     valid = set(patterns)
-    assert len(valid) == WRITERS, "writer payloads must be distinguishable"
+    assert len(valid) == (WRITERS if DISTINCT else 1)
     order = "header FIRST (unsafe, expected to fail)" if conn._HEADER_FIRST \
         else "header last"
-    print(f"payload {nbytes} B, {WRITERS} writers x {ROUNDS} rounds, {order}")
+    print(f"payload {nbytes} B, {WRITERS} writers x {ROUNDS} rounds, {order}, "
+          f"{'distinct payloads (diagnostic)' if DISTINCT else 'one payload'}")
 
-    seeds = {17 * w + 3: w for w in range(WRITERS)}
+    seeds = {seed_of(w): w for w in range(WRITERS)}
 
     def classify(seen):
+        """None if good, else (is_failure, description)."""
         if seen in valid:
             return None
         if not any(seen):
-            return "ZERO payload (right length, no data)"
+            return True, "ZERO payload (right length, no data)"
         # Which writer each byte belongs to, as runs: "offset+length:who".
         runs, cur, start = [], None, 0
         for i, b in enumerate(seen):
@@ -113,7 +127,10 @@ def main():
         # a zero byte can also be a pattern byte; fold 1-byte runs into neighbours
         big = [r for r in runs if r[1] > 1] or runs
         txt = " ".join(f"{a}+{n}:{w}" for a, n, w in big[:8])
-        return f"MIXED payload ({len(big)} runs: {txt}{' ...' if len(big) > 8 else ''})"
+        what = f"({len(big)} runs: {txt}{' ...' if len(big) > 8 else ''})"
+        if DISTINCT and all(isinstance(w, int) for _, _, w in big):
+            return False, f"blend of writers {what}"
+        return True, f"CORRUPT payload {what}"
 
     ps = serde.prefix_size()
 
@@ -139,6 +156,7 @@ def main():
             dfs.close_obj(h)
 
     bad = []
+    blends = []
     lock = threading.Lock()
     reads = hits = 0
 
@@ -156,7 +174,7 @@ def main():
         def writer(i):
             mo = None
             try:
-                mo, _ = fresh_obj(17 * i + 3)
+                mo, _ = fresh_obj(seed_of(i))
                 header, src, n = conn._prep_write(mo)
                 conn._put_sync(path, header, src, n)
             except Exception as e:
@@ -185,9 +203,12 @@ def main():
                 if seen is None:
                     continue
                 what = classify(seen[:nbytes])
-                if what:
-                    record(f"round {rnd} {name} saw a {what}")
+                if what and what[0]:
+                    record(f"round {rnd} {name} saw a {what[1]}")
                     return
+                if what:
+                    with lock:
+                        blends.append(f"round {rnd} {name}: {what[1]}")
 
         rds = [threading.Thread(target=reader, args=(raw,), daemon=True)
                for raw in (True, False)]
@@ -210,21 +231,29 @@ def main():
         else:
             what = classify(as_bytes(final, nbytes))
             conn._release(final)
-            if what:
-                record(f"round {rnd} final read: {what}")
+            if what and what[0]:
+                record(f"round {rnd} final read: {what[1]}")
+            elif what:
+                blends.append(f"round {rnd} final read: {what[1]}")
         conn._dfs.remove(path)
 
     loop.run_until_complete(conn.close())
     loop.close()
 
+    if blends:
+        print(f"\nnote: {len(blends)} read(s) blended chunks of distinct writers "
+              f"(diagnostic, not a failure):")
+        for m in blends[:5]:
+            print("  -", m)
     if bad:
         print(f"\nFAIL {len(bad)} problem(s) over {reads} racing reads ({hits} hits):")
         for m in bad[:15]:
             print("  -", m)
         return 1
     print(f"\nPASS first-store race ({ROUNDS} rounds x {WRITERS} writers, "
-          f"{reads} racing reads, {hits} hits, each a miss or one writer's "
-          f"complete payload)")
+          f"{reads} racing reads, {hits} hits, each a miss or "
+          f"{'whole chunks of the writers' if DISTINCT else 'the stored'} "
+          f"payload)")
     return 0
 
 
