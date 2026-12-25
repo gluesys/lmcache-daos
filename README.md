@@ -552,6 +552,7 @@ python3 tests/test_connector_roundtrip.py  # T2  커넥터 왕복
 python3 tests/test_plugin_routing.py       # T3  플러그인 라우팅 + daos:// 거부
 python3 tests/test_partial_object.py       # T4  잘린 객체 → 오탐 hit 없음
 python3 tests/test_concurrent_writers.py   # T5  동일 키 동시 writer
+python3 tests/test_first_store_race.py     # T5b 첫 저장과 경합하는 읽기 (0 본문 오탐 hit 없음)
 python3 tests/test_list_and_remove.py      # T7  list() + remove_sync()
 python3 tests/test_batched.py              # T8  batched_get / batched_put
 python3 tests/test_manyread.py             #     무결성 재현기 (28 MB × 30)

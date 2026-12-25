@@ -48,7 +48,9 @@ DAOS DFS(`dfs_sys` API) 네임스페이스의 self-describing 파일로 저장�
 - **잘린 객체를 hit 으로 오탐하지 않는다.** 8 B prefix 길이 프레이밍으로 부분 저장을
   read 시점에 판정한다. 초기 구현은 예외가 서빙 경로로 탈출했고, 6개 절단 지점
   시험(T4)으로 잡아 miss 반환으로 고쳤다. 같은 키에 동시 writer 40라운드 x 6 writer
-  에서 blend 없음(T5).
+  에서 blend 없음(T5). 단, T5 는 reader 가 느려 첫 저장과 경합하는 읽기의 틈을
+  거의 밟지 못했다. 헤더를 먼저 쓰던 때에는 그 틈에서 길이는 맞고 내용이 0 인
+  본문이 hit 로 나갈 수 있었고, 본문 먼저·헤더 마지막으로 바꿔 없앴다(T5b).
 - **read 한 번으로 끝난다.** 객체가 자기 자신을 기술하므로 stat·index 왕복이 없다.
   커넥터 read 실측 33.6 GB/s (2.07 GB / 62 ms, `client-6`).
 - **용량 관리 경로를 만들었다.** 그 전에는 `list()` 가 `[]` 를 돌려주고 삭제 경로가 아예
@@ -293,6 +295,7 @@ CUDA 13.3, torch 2.11.0+cu130) / DAOS 2.9.100 서버 4 rank (.41 rank0·1, .42 r
 | T3 | 플러그인 라우팅 (`CreateConnector` 경유) + `daos://` 거부 | PASS |
 | T4 | 부분 저장(잘린) 객체 6개 절단 지점 → 오탐 hit 없이 miss | PASS |
 | T5 | 동일 키 동시 writer 40라운드 × 6 writer, blend 검출 | PASS |
+| T5b | 첫 저장과 경합하는 읽기(지연 없는 reader 포함). writer 는 같은 본문을 쓰고, 읽기는 miss 또는 그 본문이어야 한다. 서로 다른 본문의 청크 단위 섞임은 `DISTINCT_PAYLOADS=1` 진단으로만 본다 | PASS (헤더 먼저 쓰던 때: 128 KiB 16회 중 16회 실패) |
 | T6 | 독립 replica 2개의 공유 L2 재사용 + 동시 read | PASS |
 | T7 | `list()` 열거 + `remove_sync()` 삭제 (플러그인 래퍼 경유 포함) | PASS |
 | T8 | `batched_get`/`batched_put` + 상속된 prefix 의미 | PASS |
@@ -493,6 +496,9 @@ DAOS_TEST_POOL=<pool> DAOS_TEST_CONT=<cont> python3 tests/test_partial_object.py
 
 # T5: 동일 키 동시 writer (WRITERS/ROUNDS/PAYLOAD_KB로 조절)
 DAOS_TEST_POOL=<pool> DAOS_TEST_CONT=<cont> python3 tests/test_concurrent_writers.py
+
+# T5b: 첫 저장과 경합하는 읽기 (DAOS_UNSAFE_HEADER_FIRST=1 이면 옛 쓰기 순서 — 실패가 정상)
+DAOS_TEST_POOL=<pool> DAOS_TEST_CONT=<cont> python3 tests/test_first_store_race.py
 
 # T7: list() 열거 + remove_sync() 삭제
 DAOS_TEST_POOL=<pool> DAOS_TEST_CONT=<cont> python3 tests/test_list_and_remove.py
